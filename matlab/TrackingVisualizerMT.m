@@ -97,12 +97,19 @@ classdef TrackingVisualizerMT < TrackingVisualizerBase
 
       iTgtOffset = obj.nTgts;
       [hPred,hTxt] = obj.hlpPlotTgts(ntgtsadd,iTgtOffset,markerPVscell,textPVscell);
-      [hPch1,hPchT] = obj.hlpPlotPches(ntgtsadd,iTgtOffset,pchTextPVs);
 
       obj.hXYPrdRed = [obj.hXYPrdRed hPred];
       obj.hXYPrdRedTxt = [obj.hXYPrdRedTxt hTxt];
-      obj.hPch = [obj.hPch hPch1];
-      obj.hPchTxt = [obj.hPchTxt hPchT];
+      if tvm.doPch
+        [hPch1,hPchT] = obj.hlpPlotPches(ntgtsadd,iTgtOffset,pchTextPVs);
+        obj.hPch = [obj.hPch hPch1];
+        obj.hPchTxt = [obj.hPchTxt hPchT];
+      end
+
+      % The new handles were created with graphics defaults, so they do not yet
+      % respect .tfHideViz/.tfHideTxt/.tfShowPch/.showOnlyPrimary.  Sync them,
+      % as vizInit() does for the handles it creates.
+      obj.updateShowHideAll();
     end
 
     function ensureNTgts(obj, ntgtsreqd)
@@ -375,14 +382,14 @@ classdef TrackingVisualizerMT < TrackingVisualizerBase
         [obj.hXYPrdRedTxt(:,~tfTgtOnHideAffected).Visible] = deal('off');
       end
 
-      % skel, pch: not affected by hide
+      % skel and pch each have their own show flag on top of the overall hide
       if ~isempty(obj.hSkel)
         onoffSkel = onIff(~isempty(obj.hSkel) && ~tvm.tfHideViz && tvm.tfShowSkel);
         set(obj.hSkel,'Visible',onoffSkel);
         obj.updateSkel();
       end
       if tvm.doPch
-        onoffPch = onIff(tvm.tfShowPch);
+        onoffPch = onIff(~tvm.tfHideViz && tvm.tfShowPch);
         [obj.hPch(tfTgtOn).Visible] = deal(onoffPch);
         [obj.hPchTxt(tfTgtOn).Visible] = deal(onoffPch);
         [obj.hPch(~tfTgtOn).Visible] = deal('off');
