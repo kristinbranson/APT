@@ -9206,17 +9206,31 @@ classdef Labeler < handle
       
       iMov = obj.currMovie;
       frm = obj.currFrame;
-      iTgt = obj.currTarget;
       tblGT = obj.gtSuggMFTable;
       
-      tfInTbl = tblGT.mov==(-iMov) & tblGT.frm==frm & tblGT.iTgt==iTgt;
-      nRow = nnz(tfInTbl);
-      if nRow>0
-        assert(nRow==1);
-        s = obj.labelsGT{iMov};
-        [tf,p] = Labels.isLabeledFT(s,frm,iTgt);
-        obj.gtSuggMFTableLbled(tfInTbl) = tf && nnz(isnan(p))==0;
-        obj.notify_('gtSuggMFTableLbledUpdated');
+      if obj.maIsMA
+        % The target index means nothing in a multianimal to-label list (see
+        % gtCurrMovFrmTgtIsInGTSuggestions), and a row stands for a whole frame,
+        % so update every row for this frame, using the same test as
+        % gtUpdateSuggMFTableLbledComplete().  Keying on .currTarget instead
+        % left these rows stale, since the animal just labeled generally is not
+        % the target index the to-label list happens to carry.
+        tfInTbl = tblGT.mov==(-iMov) & tblGT.frm==frm;
+        if any(tfInTbl)
+          obj.gtSuggMFTableLbled(tfInTbl) = obj.getIsLabeledGT(tblGT(tfInTbl,:));
+          obj.notify_('gtSuggMFTableLbledUpdated');
+        end
+      else
+        iTgt = obj.currTarget;
+        tfInTbl = tblGT.mov==(-iMov) & tblGT.frm==frm & tblGT.iTgt==iTgt;
+        nRow = nnz(tfInTbl);
+        if nRow>0
+          assert(nRow==1);
+          s = obj.labelsGT{iMov};
+          [tf,p] = Labels.isLabeledFT(s,frm,iTgt);
+          obj.gtSuggMFTableLbled(tfInTbl) = tf && nnz(isnan(p))==0;
+          obj.notify_('gtSuggMFTableLbledUpdated');
+        end
       end
     end
 
@@ -9233,18 +9247,30 @@ classdef Labeler < handle
       % Determine if current movie/frm/target is in gt suggestions.
       % 
       % tf: scalar logical
-      % idx: if tf==true, row index into .gtSuggMFTable. If tf==false, idx
-      %  is indeterminate.
+      % idx: if tf==true, row index into .gtSuggMFTable (the first matching
+      %  row). If tf==false, idx is indeterminate.
       
       assert(obj.gtIsGTMode);
       mIdx = obj.currMovIdx;
       frm = obj.currFrame;
-      iTgt = obj.currTarget;
       tblGT = obj.gtSuggMFTable;
-      tf = mIdx==tblGT.mov & frm==tblGT.frm & iTgt==tblGT.iTgt;
-      idx = find(tf);
-      assert(isempty(idx) || isscalar(idx));
+      if obj.maIsMA
+        % The target index means nothing in a multianimal to-label list: the
+        % labeler labels every animal in the frame, .currTarget is whichever
+        % animal is being worked on (0 when the frame holds no labels yet), and
+        % an imported list may hold either one row per frame or one row per
+        % animal.  So a frame is a to-label frame regardless of .currTarget.
+        isMatch = mIdx==tblGT.mov & frm==tblGT.frm;
+      else
+        iTgt = obj.currTarget;
+        isMatch = mIdx==tblGT.mov & frm==tblGT.frm & iTgt==tblGT.iTgt;
+      end
+      idx = find(isMatch);
+      assert(obj.maIsMA || isempty(idx) || isscalar(idx));
       tf = ~isempty(idx);
+      if tf
+        idx = idx(1);
+      end
     end
 
     function nNewLbls = gtComputeNewLabelCount(obj)
