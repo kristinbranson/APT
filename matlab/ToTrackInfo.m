@@ -1085,24 +1085,27 @@ classdef ToTrackInfo < matlab.mixin.Copyable
     end
 
     function tf = isempty(obj)
+      % True if obj specifies nothing to track.
       if obj.nmovies == 0,
         tf = true;
         return;
       end
       if obj.tblMFTIsSet,
-        if ~isempty(obj.tblMFT),
-          tf = false;
-          return;
-        end
+        % The movie/frame/target table is the frame specification, so it alone
+        % says whether there is anything to track.  An empty one means there
+        % is not --- e.g. after removeTblMFT() has taken out every frame that
+        % was already tracked.
+        tf = isempty(obj.tblMFT);
+        return;
       end
       if ~obj.frmIsSet,
+        % Frames unrestricted, so the movies are tracked in their entirety
         tf = false;
         return;
       end
-      if any(obj.frm1 >= obj.frm0),
-        tf = false;
-        return;
-      end
+      % A negative frm1 means "through the last frame of the movie" (see
+      % getIntervals()), so such an interval is never empty
+      tf = ~any(obj.frm1 < 0 | obj.frm1 >= obj.frm0);
     end
 
     function removeTblMFT(obj,tblMFTremove)
