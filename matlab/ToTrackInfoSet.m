@@ -29,6 +29,12 @@ classdef ToTrackInfoSet < matlab.mixin.Copyable
         'view',[],'stage',[]);
 
       ndim = ToTrackInfo.getNdim(propname);
+      if isempty(obj.ttis),
+        % No jobs in the set, so there is nothing to merge.  Same empty result
+        % as when none of the jobs has the property set, below.
+        X = {};
+        return;
+      end
       nmovies = max(cat(1,obj.ttis.movidx));
       nviews = max(cat(2,obj.ttis.views));
       nstages = max(cat(2,obj.ttis.stages));

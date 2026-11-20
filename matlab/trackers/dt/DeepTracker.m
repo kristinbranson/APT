@@ -2437,6 +2437,13 @@ classdef DeepTracker < LabelTracker
       % split up movies, views into jobs
       [jobs,gpuids] = obj.SplitTrackIntoJobs(backend,totrackinfo);
       njobs = numel(jobs);
+      if njobs == 0 ,
+        % No movies to track, so there are no jobs to spawn.  Bail out here:
+        % going on would hand the poller and the tracking monitor an empty job
+        % set, and they would error while trying to describe it.
+        error('APT:nothingToTrack', ...
+              'There is nothing to track: the current tracking mode selected no movies.') ;
+      end
       if njobs > numel(gpuids) ,
         warning('Not enough GPUs with enough available memory for the tracking jobs.') ;
         return 
