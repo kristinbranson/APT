@@ -1016,6 +1016,16 @@ classdef APTParameters
       end
     end
 
+    function tf = hasParam(prm,fld)
+      % True if the given parameters hold the named parameter.  Accepts
+      % either form getParam() does: a parameter struct or a parameter tree.
+      if isstruct(prm) ,
+        tf = structisfield(prm, fld) ;
+      else
+        tf = ~isempty(prm.findnode(fld)) ;
+      end
+    end
+
     function prm = setParam(prm,fld,val)
       if isstruct(prm),
         prm = structsetfield(prm,fld,val);
@@ -1157,7 +1167,18 @@ classdef APTParameters
     end
 
     function v = getMaxNAnimals(prm,varargin)
-      v = APTParameters.getParam(prm,'ROOT.MultiAnimal.Track.max_n_animals',varargin{:});
+      % The maximum number of animals the project expects in a frame.
+      % Read the user-facing parameter: it is the one the tracking-parameters
+      % dialog edits.  Its sibling max_n_animals is Developer-level and
+      % non-editable, and nothing writes it once the project exists, so it
+      % goes stale as soon as the user changes the animal count.  Older
+      % projects predate the user-facing parameter, so fall back to it.
+      userFieldPath = 'ROOT.MultiAnimal.Track.max_n_animals_user' ;
+      if APTParameters.hasParam(prm, userFieldPath) ,
+        v = APTParameters.getParam(prm, userFieldPath, varargin{:}) ;
+      else
+        v = APTParameters.getParam(prm, 'ROOT.MultiAnimal.Track.max_n_animals', varargin{:}) ;
+      end
     end
 
     function v = getMATargetCropPadBkgd(prm,varargin)
