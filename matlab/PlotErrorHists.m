@@ -11,7 +11,7 @@ function PlotErrorHists(errs,varargin)
 [n,nkpts,nviews] = size(errs);
 
 if isma && ~isempty(fp)
-  nplots = nkpts + round(nkpts/10); % a tenth of the space is for the table
+  nplots = nkpts + max(1, round(nkpts/10)) ; % about a tenth of the space is for the table, and always at least one row
   yborder = 0.05;
 else
   nplots = nkpts;
