@@ -98,8 +98,38 @@ classdef LabelCoreSeqMAController < LabelCoreController
   methods
 
     function updateState(obj)
-      % Sync button appearance and controls to model state.
+      % Sync button appearance, controls and hittest to model state.
       obj.enableControls() ;
+      obj.updateHitTest() ;
+    end  % function
+
+    function updateHitTest(obj)
+      % Sync which graphics respond to clicks to the model state.
+      %
+      % While the points of an animal are being laid down (LABEL state, which
+      % lasts until the last point is placed), nothing is clickable.  A click
+      % that landed on a point already placed, on an earlier-labeled animal's
+      % label, or on a prediction would select that point rather than place
+      % the next one, which made placing a point near one already placed
+      % awkward.  Once the animal is accepted, clicking is restored, so points
+      % can be selected and dragged again.
+
+      isOn = ~isequal(obj.model_.state, LabelState.LABEL) ;
+      onoff = onIff(isOn) ;
+      set(obj.hPts_(ishandle(obj.hPts_)), 'HitTest', onoff) ;
+      set(obj.hPtsOcc_(ishandle(obj.hPtsOcc_)), 'HitTest', onoff) ;
+      if ~isempty(obj.tv_)
+        obj.tv_.set_hittest(onoff) ;
+      end
+      tvPred = obj.labelerController_.tvTrkPred_ ;
+      if ~isempty(tvPred)
+        if isprop(tvPred, 'tvmt') && ~isempty(tvPred.tvmt)
+          tvPred.tvmt.set_hittest(onoff) ;
+        end
+        if isprop(tvPred, 'tvtrx') && ~isempty(tvPred.tvtrx)
+          tvPred.tvtrx.set_hittest(onoff) ;
+        end
+      end
     end  % function
 
     function updateMultiTargetLabelOverlay(obj)
@@ -141,23 +171,14 @@ classdef LabelCoreSeqMAController < LabelCoreController
     end
     
     function updateAccepted(obj)
-      % Respond to acceptLabels: update tv for current target, restore hittest.
+      % Respond to acceptLabels: update tv for current target.  Hittest is
+      % handled by updateHitTest(), via the updateState event.
 
       mdl = obj.model_ ;
       lObj = obj.labeler_ ;
       [xy, tfeo] = mdl.getLabelCoords(nan) ; % use nan for fully-occed so ROIs are drawn correctly
       iTgt = lObj.currTarget ;
       obj.tv_.updateTrackResI(xy, tfeo, iTgt) ;
-      obj.tv_.hittest_on_all() ;
-      tvPred = obj.labelerController_.tvTrkPred_ ;
-      if ~isempty(tvPred)
-        if isprop(tvPred, 'tvmt') && ~isempty(tvPred.tvmt)
-          tvPred.tvmt.hittest_on_all() ;
-        end
-        if isprop(tvPred, 'tvtrx') && ~isempty(tvPred.tvtrx)
-          tvPred.tvtrx.hittest_on_all() ;
-        end
-      end
     end  % function
 
     function updateAcceptedReset(obj) %#ok<MANU>
@@ -171,20 +192,11 @@ classdef LabelCoreSeqMAController < LabelCoreController
     end  % function
 
     function updateBeginLabel(obj)
-      % Respond to entering Label state: update HUD and disable hittest.
+      % Respond to entering Label state: update HUD.  Hittest is handled by
+      % updateHitTest(), via the updateState event that follows.
 
       mdl = obj.model_ ;
       obj.labelerController_.currImHud.hTxtTgt.BackgroundColor = mdl.CLR_NEW_TGT ;
-      obj.tv_.hittest_off_all() ;
-      tvPred = obj.labelerController_.tvTrkPred_ ;
-      if ~isempty(tvPred)
-        if isprop(tvPred, 'tvmt') && ~isempty(tvPred.tvmt)
-          tvPred.tvmt.hittest_off_all() ;
-        end
-        if isprop(tvPred, 'tvtrx') && ~isempty(tvPred.tvtrx)
-          tvPred.tvtrx.hittest_off_all() ;
-        end
-      end
     end  % function
 
     function updateLabelCoordsI(obj)

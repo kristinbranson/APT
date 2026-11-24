@@ -107,9 +107,10 @@ classdef TrackingVisualizerMT < TrackingVisualizerBase
       end
 
       % The new handles were created with graphics defaults, so they do not yet
-      % respect .tfHideViz/.tfHideTxt/.tfShowPch/.showOnlyPrimary.  Sync them,
-      % as vizInit() does for the handles it creates.
+      % respect .tfHideViz/.tfHideTxt/.tfShowPch/.showOnlyPrimary/.isHitTestOn.
+      % Sync them, as vizInit() does for the handles it creates.
       obj.updateShowHideAll();
+      obj.updateHitTestAll();
     end
 
     function ensureNTgts(obj, ntgtsreqd)
@@ -398,6 +399,16 @@ classdef TrackingVisualizerMT < TrackingVisualizerBase
     end
 
     function set_hittest(obj, onoff)
+      % Set whether the targets' graphics respond to clicks.  The flag is kept
+      % on the model so that targets added later come up matching it (see
+      % addTgts()), rather than reverting to the graphics default of 'on'.
+      obj.tvm_.isHitTestOn = strcmp(onoff, 'on') ;
+      obj.updateHitTestAll() ;
+    end
+
+    function updateHitTestAll(obj)
+      % Sync the targets' graphics to the model's hittest flag.
+      onoff = onIff(obj.tvm_.isHitTestOn) ;
       if ~isempty(obj.hXYPrdRed) % protect against rare cases uninitted obj (eg projLoad with "nomovie")
         [obj.hXYPrdRed.HitTest] = deal(onoff);
         [obj.hXYPrdRedTxt.HitTest] = deal(onoff);

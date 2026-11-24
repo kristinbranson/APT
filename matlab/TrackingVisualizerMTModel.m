@@ -26,6 +26,8 @@ classdef TrackingVisualizerMTModel < TrackingVisualizerModel
     tfShowPch % scalar logical
     tfShowSkel % scalar logical
 
+    isHitTestOn = true % scalar logical, whether the targets' graphics respond to clicks
+
     handleTagPfix % char, prefix for handle tags
 
     iTgtPrimary % [nprimary] target indices for 'primary' targets
