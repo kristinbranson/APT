@@ -1230,11 +1230,24 @@ classdef LabelerController < handle
         error(message) ;
       end
       if labeler.doesNeedSave ,
-        res = questdlg('Project has unsaved changes. Save before training?','Save Project','Save As','No','Cancel','Save As') ;
-        if strcmp(res,'Cancel')
-          return
-        elseif strcmp(res,'Save As')
-          obj.menu_file_saveas_actuated_([], []) ;
+        % Four options, so questdlg() (three buttons, max) will not do.  The
+        % options match the dialog shown when training ends, plus a Cancel
+        % that abandons training.
+        res = multiButtonQuestionDialog('Project has unsaved changes. Save before training?', ...
+                                        'Save Project', ...
+                                        {'Save', 'Save as...', 'No', 'Cancel'}, ...
+                                        'Save', ...
+                                        obj.mainFigure_) ;
+        switch res
+          case 'Save'
+            obj.save() ;
+          case 'Save as...'
+            obj.saveAs() ;
+          case 'No'
+            % Train without saving
+          otherwise
+            % Cancel, or the dialog was dismissed without a choice
+            return
         end
       end
 
