@@ -2176,7 +2176,7 @@ classdef DeepTracker < LabelTracker
             return;
           end
           if strcmpi(res,'Retrack'),
-            tblMFTRetrack = obj.getTrackingResultsTable([],'ftonly',true);
+            tblMFTRetrack = obj.getTrackingResultsTableForTotrackinfo_(totrackinfo,'ftonly',true);
             totrackinfo.addTblMFT(tblMFTRetrack);
           end
         end
@@ -2184,7 +2184,7 @@ classdef DeepTracker < LabelTracker
       end
       if ~isexternal && isCurr
         % remove frames that are already tracked
-        tblMFTTracked = obj.getTrackingResultsTable([],'ftonly',true,'aliveonly',true);
+        tblMFTTracked = obj.getTrackingResultsTableForTotrackinfo_(totrackinfo,'ftonly',true,'aliveonly',true);
         if ~isempty(tblMFTTracked),
           if obj.lObj.maIsMA,
             if totrackinfo.tblMFTIsSet,
@@ -3772,6 +3772,31 @@ classdef DeepTracker < LabelTracker
           tblTrkRes = [tblTrkRes; tblI]; %#ok<AGROW>
         end         
       end
+    end  % function
+
+    function tblTrkRes = getTrackingResultsTableForTotrackinfo_(obj, totrackinfo, varargin)
+      % Get the current tracking results for the movies totrackinfo specifies,
+      % as a table whose mov column indexes totrackinfo's movie list.
+      %
+      % The two index spaces differ: totrackinfo's tblMFT.mov indexes
+      % totrackinfo's own movie list (1..nmovies, as Labeler.trackCore_
+      % renumbers it), while getTrackingResultsTable() returns MovieIndexes
+      % into the Labeler's movie list.  Comparing the two directly silently
+      % matches rows from whichever movie happens to sit at that index in the
+      % other list, so restrict the query to the movies of this request and
+      % translate the answer into totrackinfo's numbering.
+
+      [~, mIdxFromImov] = obj.lObj.getMovIdxMovieFilesAllFull(totrackinfo.getMovfiles()) ;
+      isInProject = (double(mIdxFromImov) ~= 0) ;  % 0 for a movie not in the project
+      tblTrkRes = obj.getTrackingResultsTable(mIdxFromImov(isInProject), varargin{:}) ;
+      if isempty(tblTrkRes) ,
+        return
+      end
+      % double() both sides, so the match does not go through MovieIndex's
+      % comparison overloads
+      [isRequested, imov] = ismember(double(tblTrkRes.mov), double(mIdxFromImov)) ;
+      tblTrkRes = tblTrkRes(isRequested, :) ;
+      tblTrkRes.mov = imov(isRequested) ;
     end  % function
 
     function clearTrackingResults(obj)
