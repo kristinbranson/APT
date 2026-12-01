@@ -5618,12 +5618,9 @@ classdef LabelerController < handle
     end
 
     function menu_file_import_labels_cocojson_actuated_(obj, src, evt)  %#ok<INUSD>
-      % callback for importing labels from coco json
-
-      res = questdlg('WARNING! Importing labels will overwrite labels in your current project. Proceed?','Warning','Yes','No','Cancel','No');
-      if ~strcmpi(res,'yes'),
-        return;
-      end
+      % callback for importing labels from coco json.  Imported labels are merged
+      % with the existing labels.  The user is only asked for confirmation if some
+      % frames already have labels and would be overwritten.
 
       labeler = obj.labeler_ ;
       fname = labeler.getDefaultFilenameImportCOCOJson();
@@ -5722,16 +5719,46 @@ classdef LabelerController < handle
         args = {};
       end
       fprintf('Importing labels from %s...\n',cocojsonfile);
-      labeler.labelPosBulkImportCOCOJson(cocos,args{:});
-      fprintf('Done.\n');
+      didImport = obj.runImportAskingAboutClashes_(@(varargin)(labeler.labelPosBulkImportCOCOJson(cocos, args{:}, varargin{:}))) ;
+      if didImport
+        fprintf('Done.\n');
+      end
     end
 
-    function menu_file_import_labels_table_actuated_(obj, src, evt)  %#ok<INUSD>
-
-      res = questdlg('WARNING! Importing labels will overwrite labels in your current project. Proceed?','Warning!','Yes','No','Cancel','No');
-      if ~strcmpi(res,'yes'),
-        return;
+    function didImport = runImportAskingAboutClashes_(obj, importFunction)  %#ok<INUSL>
+      % Run importFunction, a function handle that imports labels into the project
+      % and takes optional name-value arguments, which it passes on to the model's
+      % import method.  The import is expected to merge the new labels with the
+      % existing ones, and to throw an 'APT:labelImportClash' error, having changed
+      % nothing, if some frames already have labels.  If that happens, ask the user
+      % whether to overwrite the labels on those frames, and if so run the import
+      % again with 'onClash','overwrite'.  Returns true iff labels were imported.
+      didImport = false ;
+      try
+        importFunction() ;
+        didImport = true ;
+      catch exception
+        if ~strcmp(exception.identifier, 'APT:labelImportClash')
+          rethrow(exception) ;
+        end
+        res = questdlg(sprintf('%s\n\nImporting will overwrite the labels on these frames.  Proceed?', exception.message), ...
+                       'Warning', ...
+                       'Yes', ...
+                       'No', ...
+                       'Cancel', ...
+                       'No') ;
+        if ~strcmpi(res, 'yes')
+          return
+        end
+        importFunction('onClash', 'overwrite') ;
+        didImport = true ;
       end
+    end  % function
+
+    function menu_file_import_labels_table_actuated_(obj, src, evt)  %#ok<INUSD>
+      % callback for importing labels from a table in a mat file.  Imported labels
+      % are merged with the existing labels.  The user is only asked for
+      % confirmation if some frames already have labels and would be overwritten.
 
       labeler = obj.labeler_ ;
       lastFile = labeler.rcGetProp('lastLabelMatfile');
@@ -5744,8 +5771,10 @@ classdef LabelerController < handle
       end
       fname = fullfile(pth,fname);
       t = loadSingleVariableMatfile(fname);
-      labeler.labelPosBulkImportTbl(t);
-      fprintf('Loaded %d labeled frames from file ''%s''.\n',height(t),fname);
+      didImport = obj.runImportAskingAboutClashes_(@(varargin)(labeler.labelPosBulkImportTbl(t, varargin{:}))) ;
+      if didImport
+        fprintf('Loaded %d labeled frames from file ''%s''.\n',height(t),fname);
+      end
     end
 
     function menu_file_export_stripped_lbl_actuated_(obj, src, evt)  %#ok<INUSD>

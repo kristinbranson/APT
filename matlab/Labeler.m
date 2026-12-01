@@ -7149,8 +7149,15 @@ classdef Labeler < handle
 %     end
     
     function labelPosBulkImportTblMov(obj,tblFT,iMov,varargin)
-      % Set labels for current movie/target from a table. GTmode supported.
-      % Existing labels *are cleared*!
+      % Import labels for one movie from a table. GTmode supported.
+      %
+      % The new labels are MERGED with the labels already in the movie: labels on
+      % frames that were not labeled before are added to the existing labels.  A
+      % "clash" is a frame that has labels both in the movie and in tblFT.  By
+      % default, if there is any clash then nothing is imported and an error with
+      % identifier 'APT:labelImportClash' is thrown, describing the clashes.  Pass
+      % 'onClash','overwrite' to instead replace the existing labels on the
+      % clashing frames with the labels in tblFT.
       %
       % tblFT: table with fields .frm, .iTgt, .p, .tfocc. CANNOT have field
       % .mov, to avoid possible misunderstandings/bugs. This meth sets
@@ -7164,18 +7171,43 @@ classdef Labeler < handle
       %
       % iMov: optional scalar movie index into which labels are imported.
       %   Defaults to .currMovie.
+      %
+      % Optional arguments:
+      % docompact: Whether to compactify the target indices of the new labels.
+      %   Default: false.
+      % onClash: What to do if some frames already have labels, either 'error' (the
+      %   default) or 'overwrite'.  See above.
       % 
       % No checking is done against image or crop size.
       
-      docompact = myparse(varargin,...
-        'docompact',false ...
+      [docompact, onClash] = myparse(varargin,...
+        'docompact',false, ...
+        'onClash','error' ...
         );
+      checkOnClashValue(onClash) ;
 
       if exist('iMov','var')==0
         iMov = obj.currMovie;
       end
       assert(iMov>0);
 
+      s = obj.labelsFromImportTable_(tblFT, docompact, iMov) ;
+      if strcmp(onClash, 'error')
+        clashDescriptions = obj.labelDescribeImportClashes_(iMov, s, []) ;
+        if ~isempty(clashDescriptions)
+          error('APT:labelImportClash', ...
+                '%s', ...
+                formatLabelImportClashMessage(clashDescriptions)) ;
+        end
+      end
+      obj.labelMergeImportedIntoMovie_(iMov, s, []) ;
+      obj.labelImportDidChange_() ;
+    end
+
+    function s = labelsFromImportTable_(obj, tblFT, docompact, iMov)
+      % Convert the table (or Labels struct) tblFT of labels to import into a Labels
+      % struct for movie iMov.  Checks that the table is well-formed.  Does not
+      % change the project.  See labelPosBulkImportTblMov() for the table format.
       tsnow = now;
       if istable(tblFT)
         % atm pTS are overwritten/set as "now"
@@ -7193,7 +7225,6 @@ classdef Labeler < handle
         end
         %assert(islogical(tblFT.tfocc));
 
-        warningNoTrace('Existing labels cleared!');
         tblFT.pTS = tsnow*ones(size(tblFT.tfocc));
         s = Labels.fromtable(tblFT);
       else
@@ -7204,16 +7235,16 @@ classdef Labeler < handle
         fprintf(1,'Movie %d: %d labeled frms, %d frms compactified.\n',...
           iMov,nfrmslbl,nfrmscompact);
       end
-      
-      PROPS = obj.gtGetSharedProps_();
-      obj.(PROPS.LBL){iMov} = s;
+    end
 
+    function labelImportDidChange_(obj)
+      % Bring the rest of the model up to date after labels have been imported.
       obj.syncPropsMovieFilesAllHaveLabels_() ;
       obj.notify_('updateFrameTableComplete');
       if obj.gtIsGTMode
         obj.gtUpdateSuggMFTableLbledComplete('donotify',true);
       else
-        obj.lastLabelChangeTS = tsnow;
+        obj.lastLabelChangeTS = now;
       end
       obj.labeledposNeedsSave = true;
     end
@@ -7226,8 +7257,14 @@ classdef Labeler < handle
       % added. Otherwise, a new movie will be created which is actually a
       % directory containing consecutively named frames that APT will read
       % as if it is a single movie, with one frame per labeled image. 
-      % Labels for each referenced movie will be REPLACED by labels in
-      % cocos. 
+      % Labels in cocos are MERGED with the labels already in the project: for
+      % each referenced movie, labels on frames that were not labeled before are
+      % added to the existing labels.  A "clash" is a frame that has labels both
+      % in the project and in cocos.  By default, if there is any clash then
+      % nothing is imported and an error with identifier 'APT:labelImportClash' is
+      % thrown, describing the clashes.  Pass 'onClash','overwrite' to instead
+      % replace the existing labels on the clashing frames with the labels in
+      % cocos.
       %
       % Input:
       % cocos: struct containing data read from COCO json file
@@ -7266,22 +7303,50 @@ classdef Labeler < handle
       % overwrite: Whether to overwrite files that exist. Default: true
       % imname: Base name of created images. Default: 'frame'.
       % cocojsonfile: Path to coco json file. Must be provided if movie
-      % info is not in the coco structure. 
+      % info is not in the coco structure.
+      % onClash: What to do if some frames already have labels in the project,
+      % either 'error' (the default) or 'overwrite'.  See above.
 
-      [outimdir,overwrite,imname,cocojsonfile,copyims] = myparse(varargin,...
+      [outimdir,overwrite,imname,cocojsonfile,copyims,onClash] = myparse(varargin,...
         'outimdir','','overwrite',true,'imname','frame',...
-        'cocojsonfile','','copyims',true);
+        'cocojsonfile','','copyims',true,'onClash','error');
+
+      checkOnClashValue(onClash) ;
 
       % import labels from COCO json file
       hasmovies = isfield(cocos,'info') && isfield(cocos.info,'movies');
 
-      PROPS = obj.gtGetSharedProps_();
       tsnow = now;
 
       if hasmovies,
         moviefilepaths = cocos.info.movies;
-        for imov = 1:numel(moviefilepaths),
-          moviecurr = moviefilepaths(imov,:); 
+        movieCount = numel(moviefilepaths) ;
+
+        % Convert from coco format to label format for each movie, and check for
+        % clashes with existing labels *before* changing anything, so that a clash
+        % leaves the project untouched.
+        labelsFromMovieIndex = cell(1, movieCount) ;
+        roisFromMovieIndex = cell(1, movieCount) ;
+        clashDescriptions = cell(1, 0) ;
+        for imov = 1:movieCount,
+          labelsFromMovieIndex{imov} = Labels.fromcoco(cocos,'imov',imov,'tsnow',tsnow);
+          roisFromMovieIndex{imov} = LabelROI.fromcoco(cocos,'imov',imov);
+          [isMovieInProject, imovInProject] = obj.movieSetInProj(moviefilepaths(imov,:)) ;
+          if isMovieInProject
+            % (If the movie is not in the project yet, it has no labels to clash with.)
+            clashDescriptions = ...
+              [clashDescriptions, ...
+               obj.labelDescribeImportClashes_(imovInProject, labelsFromMovieIndex{imov}, roisFromMovieIndex{imov})] ;  %#ok<AGROW>
+          end
+        end
+        if strcmp(onClash, 'error') && ~isempty(clashDescriptions)
+          error('APT:labelImportClash', ...
+                '%s', ...
+                formatLabelImportClashMessage(clashDescriptions)) ;
+        end
+
+        for imov = 1:movieCount,
+          moviecurr = moviefilepaths(imov,:);
           % todo: check multiview, hastrx, gtmode, macros
           % projects
           % is this movie already added to the project?
@@ -7300,24 +7365,7 @@ classdef Labeler < handle
             fprintf('\n');
           end
           fprintf('Project movie index = %d\n',imovmatch);
-          % convert from coco format to label format for this movie
-          label_s = Labels.fromcoco(cocos,'imov',imov,'tsnow',tsnow);
-          if ~isempty(label_s),
-            fprintf('Imported %d labels\n',size(label_s.p,2));
-            % store in obj.labels
-            obj.(PROPS.LBL){imovmatch} = label_s;
-          end
-          % add label rois
-          % label boxes are stored in labelsRoi as corners (xl,yt);(xl,yb);(xr,yb);(xr,yb)
-          labelroi_s = LabelROI.fromcoco(cocos,'imov',imov);
-          if ~isempty(labelroi_s),
-            fprintf('Imported %d labeled ROIs\n',size(labelroi_s.verts,3));
-            % store in obj.labels
-            obj.labelsRoi{imovmatch} = labelroi_s;
-          end
-          if isempty(label_s) && isempty(labelroi_s),
-            fprintf('No labels found for this movie\n');
-          end
+          obj.labelMergeImportedIntoMovie_(imovmatch, labelsFromMovieIndex{imov}, roisFromMovieIndex{imov}) ;
         end
       else
 
@@ -7360,22 +7408,16 @@ classdef Labeler < handle
         fprintf('Project movie index = %d\n',imovmatch);
         % convert from coco format to label format for this movie
         label_s = Labels.fromcoco(cocos,'tsnow',tsnow);
-        if ~isempty(label_s),
-          fprintf('Imported %d labels\n',size(label_s.p,2));
-          % store in obj.labels
-          obj.(PROPS.LBL){imovmatch} = label_s;
-        end
-        % add label rois
-        % label boxes are stored in labelsRoi as corners (xl,yt);(xl,yb);(xr,yb);(xr,yb)
         labelroi_s = LabelROI.fromcoco(cocos);
-        if ~isempty(labelroi_s),
-          fprintf('Imported %d labeled ROIs\n',size(labelroi_s.verts,3));
-          % store in obj.labels
-          obj.labelsRoi{imovmatch} = labelroi_s;
+        if strcmp(onClash, 'error')
+          clashDescriptions = obj.labelDescribeImportClashes_(imovmatch, label_s, labelroi_s) ;
+          if ~isempty(clashDescriptions)
+            error('APT:labelImportClash', ...
+                  '%s', ...
+                  formatLabelImportClashMessage(clashDescriptions)) ;
+          end
         end
-        if isempty(label_s) && isempty(labelroi_s),
-          fprintf('No labels found');
-        end
+        obj.labelMergeImportedIntoMovie_(imovmatch, label_s, labelroi_s) ;
       end
       obj.updateMovieFilesAllHaveLbls();
       obj.syncPropsMovieFilesAllHaveLabels_() ;
@@ -7388,17 +7430,106 @@ classdef Labeler < handle
       obj.labeledposNeedsSave = true;
 
     end
-    
-    function labelPosBulkImportTbl(obj,tblMFT)
+
+    function descriptions = labelDescribeImportClashes_(obj, imov, labelsNew, roisNew)
+      % Describe how the labels and label ROIs about to be imported (from a COCO
+      % structure or a table) clash with the ones already in the project, for
+      % movie imov in the current mode (regular or GT).  A clash is a frame that
+      % has labels (or ROIs) both in the project and in the new data.  Does not
+      % change anything.
+      %
+      % imov: index of a movie in the project.
+      % labelsNew: Labels struct, or [].
+      % roisNew: LabelROI struct, or [].
+      %
+      % descriptions: 1 x n cell array, with n either 0 (no clash) or 1.  If 1,
+      %   the element is a struct with fields .movie (char) and .frames (column
+      %   vector of clashing frame indices).
+      descriptions = cell(1, 0) ;
+      PROPS = obj.gtGetSharedProps_() ;
+      labelClashFrames = Labels.clashFrames(obj.(PROPS.LBL){imov}, labelsNew) ;
+      roisOld = obj.labelGetRoisForMovie_(imov) ;
+      if isempty(roisOld) || isempty(roisNew)
+        roiClashFrames = zeros(0, 1) ;
+      else
+        roiClashFrames = intersect(unique(roisOld.f), unique(roisNew.f)) ;
+      end
+      clashFrames = union(labelClashFrames, double(roiClashFrames(:))) ;
+      if isempty(clashFrames)
+        return
+      end
+      movieName = obj.(PROPS.MFAF){imov, 1} ;
+      descriptions = { struct('movie', movieName, 'frames', clashFrames(:)) } ;
+    end  % function
+
+    function rois = labelGetRoisForMovie_(obj, imov)
+      % Get the label ROIs (a.k.a. label boxes) for movie imov, in the current mode
+      % (regular or GT).  Returns [] if there are none stored for that movie.
+      %
+      % The label ROIs are not in PROPS_GTSHARED, so pick the field by hand.
+      if obj.gtIsGTMode
+        roiFieldName = 'labelsRoiGT' ;
+      else
+        roiFieldName = 'labelsRoi' ;
+      end
+      roisFromMovieIndex = obj.(roiFieldName) ;
+      if imov <= numel(roisFromMovieIndex)
+        rois = roisFromMovieIndex{imov} ;
+      else
+        rois = [] ;
+      end
+    end  % function
+
+    function labelMergeImportedIntoMovie_(obj, imov, labelsNew, roisNew)
+      % Merge the labels and label ROIs imported from a COCO structure into movie
+      % imov, in the current mode (regular or GT).  Existing labels on frames that
+      % have no new labels are kept.  Existing labels on frames that do have new
+      % labels are replaced, so callers must check for clashes first if they care.
+      %
+      % labelsNew: Labels struct, or [].
+      % roisNew: LabelROI struct, or [].
+      PROPS = obj.gtGetSharedProps_() ;
+      if ~isempty(labelsNew)
+        fprintf('Imported %d labels\n', size(labelsNew.p, 2)) ;
+        obj.(PROPS.LBL){imov} = Labels.mergeByFrame(obj.(PROPS.LBL){imov}, labelsNew) ;
+      end
+      if ~isempty(roisNew)
+        % Label boxes are stored in labelsRoi as corners (xl,yt);(xl,yb);(xr,yb);(xr,yb)
+        fprintf('Imported %d labeled ROIs\n', size(roisNew.verts, 3)) ;
+        if obj.gtIsGTMode
+          roiFieldName = 'labelsRoiGT' ;
+        else
+          roiFieldName = 'labelsRoi' ;
+        end
+        obj.(roiFieldName){imov} = mergeLabelRoiByFrame(obj.labelGetRoisForMovie_(imov), roisNew) ;
+      end
+      if isempty(labelsNew) && isempty(roisNew)
+        fprintf('No labels found for this movie\n') ;
+      end
+    end  % function
+
+    function labelPosBulkImportTbl(obj,tblMFT,varargin)
       % Like labelPosBulkImportTblMov, but table may include movie 
-      % fullpaths. 
+      % fullpaths.  As there, the new labels are MERGED with the existing labels.
+      % All the movies are checked for clashes before any labels are imported, so
+      % that a clash (or a malformed table) leaves the project untouched.  By
+      % default, a clash causes an error with identifier 'APT:labelImportClash'.
+      % Pass 'onClash','overwrite' to instead replace the existing labels on the
+      % clashing frames.
       %
       % tblMFT: table with fields .mov, .frm, .iTgt, .p, .tfocc. tblFT.mov are 
       % movie full-paths and they must match entries in 
       % obj.movieFilesAllFullGTaware *exactly*. 
       % For multiview projects, tblFT.mov must match 
       % obj.movieFilesAllFullGTaware(:,1).
+      %
+      % Optional arguments:
+      % onClash: What to do if some frames already have labels, either 'error' (the
+      %   default) or 'overwrite'.
       
+      onClash = myparse(varargin, 'onClash', 'error') ;
+      checkOnClashValue(onClash) ;
+
       movs = tblMFT.mov;
       mfaf1 = obj.movieFilesAllFullGTaware(:,1);
       [tf,iMov] = ismember(movs(:,1),mfaf1); % iMov are movie indices
@@ -7410,14 +7541,33 @@ classdef Labeler < handle
       
       iMovUn = unique(iMov);
       nMovUn = numel(iMovUn);
+
+      % First pass: convert the table to labels for each movie (which checks that
+      % it is well-formed), and look for clashes.  Nothing is changed.
+      labelsFromUniqueMovieIndex = cell(nMovUn, 1) ;
+      clashDescriptions = cell(1, 0) ;
       for iiMovUn=1:nMovUn
         imovcurr = iMovUn(iiMovUn);
         tfmov = iMov==imovcurr;
-        nrows = nnz(tfmov);
-        fprintf('Importing %d rows for movie %d.\n',nrows,imovcurr);
-        obj.labelPosBulkImportTblMov(...
-          tblMFT(tfmov,{'frm' 'iTgt' 'p' 'tfocc'}),imovcurr);
+        labelsFromUniqueMovieIndex{iiMovUn} = ...
+          obj.labelsFromImportTable_(tblMFT(tfmov,{'frm' 'iTgt' 'p' 'tfocc'}), false, imovcurr) ;
+        clashDescriptions = ...
+          [clashDescriptions, ...
+           obj.labelDescribeImportClashes_(imovcurr, labelsFromUniqueMovieIndex{iiMovUn}, [])] ;  %#ok<AGROW>
       end
+      if strcmp(onClash, 'error') && ~isempty(clashDescriptions)
+        error('APT:labelImportClash', ...
+              '%s', ...
+              formatLabelImportClashMessage(clashDescriptions)) ;
+      end
+
+      % Second pass: import.
+      for iiMovUn=1:nMovUn
+        imovcurr = iMovUn(iiMovUn);
+        fprintf('Importing %d rows for movie %d.\n',nnz(iMov==imovcurr),imovcurr);
+        obj.labelMergeImportedIntoMovie_(imovcurr, labelsFromUniqueMovieIndex{iiMovUn}, []) ;
+      end
+      obj.labelImportDidChange_() ;
     end
 
     % Was only called from HT mode (now removed).  Retained as reasonable API.
