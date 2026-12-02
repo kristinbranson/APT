@@ -1633,7 +1633,7 @@ def datestr():
     return datetime.datetime.now().strftime('%Y%m%d')
 
 
-def submit_job(name, cmd, dir,queue='gpu_rtx ',gpu_model=None,timeout=72*60,run_dir='/groups/branson/home/kabram/bransonlab/APT/deepnet',sing_image='/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif',precmd='',numcores=5,n_omp_threads=2):
+def submit_job(name, cmd, dir,queue='gpu_rtx ',gpu_model=None,timeout=72*60*2,run_dir='/groups/branson/home/kabram/bransonlab/APT/deepnet',sing_image='/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif',precmd='',numcores=5,n_omp_threads=2):
     assert numcores>=(n_omp_threads*2+1)
     import subprocess
     sing_script = os.path.join(dir,  name + '.sh')

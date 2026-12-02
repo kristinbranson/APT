@@ -52,7 +52,8 @@ dpk_skel_csv = None
 dpk_py_path = '/groups/branson/home/leea30/git/dpk:/groups/branson/home/leea30/git/imgaug'
 expname_dict_normaltrain = None
 # sing_img = '/groups/branson/bransonlab/mayank/singularity/tf23_mmdetection.sif'
-default_sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif'
+# default_sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif'
+default_sing_img = '/groups/branson/home/kabram/bransonlab/singularity/hopper_pycharm.sif'
 
 if getpass.getuser() == 'kabram':
     # cache_dir = '/nrs/branson/mayank/apt_cache_2'
