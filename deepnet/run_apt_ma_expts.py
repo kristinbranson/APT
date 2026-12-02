@@ -33,11 +33,25 @@ out_dir = '/groups/branson/bransonlab/mayank/apt_results'
 loc_file_str = 'loc.json'
 loc_file_str_neg = 'loc_neg.json'  # loc file with neg ROIs
 loc_file_str_inc = 'loc_neg_inc_{}.json'
-alg_names = ['2stageHT','2stageHT_hrnet_grone_hrnet', '2stageHT_hrformer','2stageHT_hrnet_hrformer','2stageBBox_hrformer','2stageBBox_grone_hrnet','2stageBBox', 'grone', 'grone_hrnet' ,'openpose','cid','dekr','openpose_4x']#,'2stageBBox_vitpose']
+# Params for the algs that share another alg's trn pack but differ only in a network param. [first stage/single stage, second stage]
+alg_params = {'grone_hrformer': [{'mdn_backbone': '\\"hrformer\\"'}, {}],
+              'dekr_hrformer': [{'mmpose_net': '\\"dekr\\"', 'mmpose_dekr_backbone': '\\"hrformer\\"'}, {}],
+              '2stageBBox_frcnn': [{'mmdetect_net': '\\"frcnn\\"'}, {}]}
+alg_names = ['2stageHT_hrnet_grone_hrnet', '2stageHT_hrnet_hrformer','2stageBBox_hrformer','2stageBBox_grone_hrnet','2stageBBox','2stageBBox_frcnn', 'grone', 'grone_hrnet' ,'grone_hrformer','openpose','openpose_4x','cid','dekr','dekr_hrformer']#,'2stageBBox_vitpose']
 cache_dir = '/groups/branson/bransonlab/mayank/apt_cache_2'
 run_dir = '/groups/branson/bransonlab/mayank/APT/deepnet'
 n_round_inc = 8
 n_min_inc = 10
+
+
+def get_gt_db_file(proj_name, view):
+    # gt_db is train_db.json with the current poseConfig, train_TF.json for gt dbs made earlier
+    gt_dir = os.path.join(cache_dir, proj_name, 'multi_mdn_joint_torch', f'view_{view}', 'gt_db')
+    for fname in ('train_db.json', 'train_TF.json'):
+        gt_db = os.path.join(gt_dir, fname)
+        if os.path.exists(gt_db):
+            return gt_db
+    raise FileNotFoundError(f'No train_db.json or train_TF.json in {gt_dir}. Run create_gt_db first')
 
 
 class ma_expt(object):
@@ -104,6 +118,7 @@ class ma_expt(object):
                 ('crop',):[{'rescale':0.5},{}],
                 ('openpose_4x', ):[{'op_hires_ndeconv': 2},{}],
                 ('grone_hrnet',): [{'mdn_use_hrnet': True}, {}],
+                ('dekr',): [{'mmpose_net': '\\"dekr\\"'}, {}],
                 ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet':True}],
                 ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet':True}],
                 ('2stageBBox_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
@@ -124,9 +139,19 @@ class ma_expt(object):
             self.dstr = '01122026'
             self.imsz = (2048, 4696)
             self.train_dstr = '01122026'
-            self.crop_types = ('crop', 'nocrop')
+            self.crop_types = ('crop',)
             self.mask_types = ('mask', )
-            self.params = {}
+            self.params = {('dekr',): [{'mmpose_net': '\\"dekr\\"'}, {}],
+                           ('cid',): [{'mmpose_net': '\\"cid\\"'}, {}],
+            ('openpose_4x',): [{'op_hires_ndeconv': 2}, {}],
+            ('grone_hrnet',): [{'mdn_use_hrnet': True}, {}],
+            ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet': True}],
+            ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet': True}],
+            ('2stageBBox_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
+            ('2stageBBox_vitpose',): [{}, {'mmpose_net': '\\"vitpose\\"'}],
+            ('2stageHT_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
+            ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
+                           }
             self.ex_db = None  # set once a train_TF.json exists. Needed only for show_results
             self.n_pts = 4
             self.dropoff = 0.4
@@ -141,7 +166,17 @@ class ma_expt(object):
             self.train_dstr = '01122026'
             self.crop_types = ('nocrop', )
             self.mask_types = ('nomask', )
-            self.params = {}
+            self.params = {('dekr',): [{'mmpose_net': '\\"dekr\\"'}, {}],
+                           ('cid',): [{'mmpose_net': '\\"cid\\"'}, {}],
+            ('openpose_4x',): [{'op_hires_ndeconv': 2}, {}],
+            ('grone_hrnet',): [{'mdn_use_hrnet': True}, {}],
+            ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet': True}],
+            ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet': True}],
+            ('2stageBBox_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
+            ('2stageBBox_vitpose',): [{}, {'mmpose_net': '\\"vitpose\\"'}],
+            ('2stageHT_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
+            ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
+                           }
             self.ex_db = None  # set once a train_TF.json exists. Needed only for show_results
             self.n_pts = 16
             self.dropoff = 0.4
@@ -401,11 +436,15 @@ class ma_expt(object):
             if not set(curk).issubset(set(t_type)): continue
             add_params = self.params[curk][1] if stg == 'second' else self.params[curk][0]
             params.update(add_params)
+        if alg in alg_params:
+            params.update(alg_params[alg][1] if stg == 'second' else alg_params[alg][0])
 
         alg_use = alg
+        if alg.startswith('dekr'):
+            alg_use = 'dekr'
         if alg.startswith('openpose'):
             alg_use = 'openpose'
-        if alg == '2stageBBox_hrformer' or alg=='2stageBBox_vitpose' or alg=='2stageBBox_grone_hrnet':
+        if alg == '2stageBBox_hrformer' or alg=='2stageBBox_vitpose' or alg=='2stageBBox_grone_hrnet' or alg=='2stageBBox_frcnn':
             alg_use = '2stageBBox'
         if alg.startswith('2stageHT'):
             alg_use = '2stageHT'
@@ -432,7 +471,7 @@ class ma_expt(object):
             stg_str = ''
             train_name = '_'.join(t_type[:-1] + (self.train_dstr,))
             net_type = conf['TrackerData']['trnNetTypeString']
-            if alg == 'dekr':
+            if alg.startswith('dekr'):
                 net_type = 'multi_dekr'
 
 
@@ -487,6 +526,10 @@ class ma_expt(object):
                 continue
             elif set(('2stageBBox_grone_hrnet', 'crop')).issubset(set(cur_type)):
                 continue
+            elif set(('2stageBBox_frcnn', 'crop')).issubset(set(cur_type)):
+                continue
+            elif set(('2stageBBox_frcnn', 'second')).issubset(set(cur_type)):
+                continue  # same grone second stage as 2stageBBox
             else:
                 new_t_types.append(cur_type)
 
@@ -494,7 +537,7 @@ class ma_expt(object):
 
         return t_types
 
-    def run_train(self, t_types=None, redo=False,queue='gpu_a100',run_type='dry'):
+    def run_train(self, t_types=None, redo=False,queue='gpu_h100',run_type='dry'):
         t_types = self.get_types(t_types)
         for t in t_types:
             settings = self.get_settings(t)
@@ -510,9 +553,12 @@ class ma_expt(object):
             conf_str = ' '.join([f'{k} {v}' for k, v in params.items()])
             err_file = os.path.join(self.trnp_dir,alg,train_name + '.err')
 
-            sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif'
-            if ('vitpose' in alg) or (alg== 'dekr'):
-                sing_img = '/groups/branson/home/kabram/bransonlab/singularity/mmpose_1x.sif'
+            if self.name in ['ratcity','chimpact']:
+                sing_img = '/groups/branson/home/kabram/bransonlab/singularity/hopper_pycharm.sif'
+            else:
+                sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif'
+                if ('vitpose' in alg) or alg.startswith('dekr'):
+                    sing_img = '/groups/branson/home/kabram/bransonlab/singularity/mmpose_1x.sif'
 
             cmd = f'APT_interface.py {lbl_file} -name {train_name} -json_trn_file {loc_file} -conf_params {conf_str} -cache {cache_dir} {stg_str} -type {net_type} train -use_cache'
             precmd = 'export CUDA_VISIBLE_DEVICES=0'
@@ -743,9 +789,9 @@ class ma_expt(object):
             rae.run_jobs(train_name+'_'+self.name,
                      cmd,
                      run_dir=run_dir,
-                     queue='gpu_rtx',
+                     queue='gpu_a100',
                      precmd='',
-                     logdir=self.log_dir, nslots=3)
+                     logdir=self.log_dir)#, nslots=3)
 
     def get_results(self, t_types=None, only_last=True,res_dstr=None,force=False):
         if t_types is None:
@@ -772,7 +818,7 @@ class ma_expt(object):
                 res[curt_str] = pt.pickle_load(cur_res_file)
                 continue
             for v in range(settings['nviews']):
-                gt_db = os.path.join(cache_dir, proj_name, 'multi_mdn_joint_torch', 'view_{}', 'gt_db', 'train_TF.json').format(v)
+                gt_db = get_gt_db_file(proj_name, v)
                 train_cache_dir = settings['train_cache_dir'].format(v)
                 try:
                     tfile = rae.get_traindata_file_flexible(train_cache_dir, run_name, proj_name)
@@ -854,7 +900,7 @@ class ma_expt(object):
             train_name = settings['train_name']
             all_res_inc = []
             for v in range(settings['nviews']):
-                gt_db = os.path.join(cache_dir, proj_name, 'multi_mdn_joint_torch', 'view_{}', 'gt_db', 'train_TF.json').format(v)
+                gt_db = get_gt_db_file(proj_name, v)
                 for ndx in range(n_round_inc):
                     job_name = self.name + '_' + train_name + f'_inc_{ndx}'
                     inc_train_name = f'{train_name}_inc_{ndx}'
@@ -910,7 +956,7 @@ class ma_expt(object):
             run_name = 'deepnet'
             t_str.append('_'.join(curt))
             for v in range(settings['nviews']):
-                gt_db = os.path.join(cache_dir, proj_name, 'multi_mdn_joint_torch', 'view_{}', 'gt_db', 'train_TF.json').format(v)
+                gt_db = get_gt_db_file(proj_name, v)
                 train_cache_dir = settings['train_cache_dir'].format(v)
                 tfile = rae.get_traindata_file_flexible(train_cache_dir, run_name, proj_name)
                 conf = pt.pickle_load(tfile)[1]

@@ -30,17 +30,17 @@ from mmpose.codecs import SPR
 import multiprocessing as mp
 
 
-# With mmpose 2, dekr doesn't support masking anymore. So should be disabled in the front end
-# # TODO: DEKR drops heatmap masks. Adding heatmap masks to the output
-# @KEYPOINT_CODECS.register_module(force=True)
-# class SPR_mask(SPR):
-#     field_mapping_table = dict(
-#         heatmaps='heatmaps',
-#         heatmap_weights='heatmap_weights',
-#         displacements='displacements',
-#         displacement_weights='displacement_weights',
-#         heatmap_mask='heatmap_mask'
-#     )
+# The stock SPR codec drops the heatmap mask made by BottomupGetHeatmapMask, because PackPoseInputs only packs the keys in the
+# encoder's field_mapping_table. DEKRHead.loss uses gt_fields.heatmap_mask when it is present, so adding it here is all that is needed.
+@KEYPOINT_CODECS.register_module(force=True)
+class SPR_mask(SPR):
+    field_mapping_table = dict(
+        heatmaps='heatmaps',
+        heatmap_weights='heatmap_weights',
+        displacements='displacements',
+        displacement_weights='displacement_weights',
+        heatmap_mask='heatmap_mask'
+    )
 
 
 
