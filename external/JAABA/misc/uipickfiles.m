@@ -248,7 +248,9 @@ end
 %   1 => folder icon before and filesep after
 %   2 => bullet before and filesep after
 %   3 => filesep after only
-folder_style_pref = 1;
+% Styles 1 and 2 mark a folder up as HTML, which a listbox no longer renders
+% (R2024b shows no icon for style 1), so use the plain style.
+folder_style_pref = 3;
 fsdata = set_folder_style(folder_style_pref);
 
 % Initialize file lists.
@@ -315,10 +317,10 @@ else
 		'Name',prop.prompt,...
 		'IntegerHandle','off',...
 		'CloseRequestFcn',@cancel,...
-		'CreateFcn',{@movegui,'center'},...
 		'ButtonDownFcn',@reset_figure_size,...
 		'KeyPressFcn',@keypressmisc,...
 		'Visible','off');
+	movegui(fig,'center')
 end
 
 % Set system-dependent items.
@@ -335,15 +337,23 @@ elseif ispc
 	mod_key = 'control';
 	action = 'Right-click';
 else
-	sort_ctrl_size = get(fig,'DefaultUIControlFontSize') - 1;
+	sort_ctrl_size = [];  % set below, from a uicontrol's own font size
 	mod_key = 'control';
 	action = 'Right-click';
 end
 
 % Create uicontrols.
-frame1 = uicontrol('Style','frame',...
+% The two frames are panels, created first so that the controls drawn over
+% them stay on top (a uicontrol of style 'frame' is long obsolete).
+frame1 = uipanel('Units','pixels',...
+	'BorderType','line',...
+	'HighlightColor','k',...
+	'BackgroundColor',gray,...
 	'Position',[255 260 110 70]);
-frame2 = uicontrol('Style','frame',...
+frame2 = uipanel('Units','pixels',...
+	'BorderType','line',...
+	'HighlightColor','k',...
+	'BackgroundColor',gray,...
 	'Position',[275 135 110 100]);
 
 navlist = uicontrol('Style','listbox',...
@@ -354,6 +364,9 @@ navlist = uicontrol('Style','listbox',...
 	'Callback',@clicknav,...
 	'KeyPressFcn',@keypressnav,...
 	'Max',2);
+if isempty(sort_ctrl_size)
+	sort_ctrl_size = get(navlist,'FontSize') - 1;
+end
 
 tri_up = repmat([1 1 1 1 0 1 1 1 1;1 1 1 0 0 0 1 1 1;1 1 0 0 0 0 0 1 1;...
 	1 0 0 0 0 0 0 0 1],[1 1 3]);
@@ -405,23 +418,12 @@ openbut = uicontrol('Style','pushbutton',...
 	'KeyPressFcn',@keypressmisc,...
 	'Callback',@open);
 
-arrow = [ ...
-	'        1   ';
-	'        10  ';
-	'         10 ';
-	'000000000000';
-	'         10 ';
-	'        10  ';
-	'        1   '];
-cmap = NaN(128,3);
-cmap(double('10'),:) = [0.5 0.5 0.5;0 0 0];
-arrow_im = NaN(7,76,3);
-arrow_im(:,45:56,:) = ind2rgb(double(arrow),cmap);
+% The arrow is a character (it was an image laid over the text, which only
+% lines up where a button centers both).
 addbut = uicontrol('Style','pushbutton',...
 	'Position',[270 270 80 20],...
-	'String','Add    ',...
+	'String',['Add ',char(8594)],...
 	'Enable','off',...
-	'CData',arrow_im,...
 	'KeyPressFcn',@keypressmisc,...
 	'Callback',@add);
 if prop.smartadd
@@ -461,17 +463,16 @@ dir_popup = uicontrol('Style','popupmenu',...
 	'KeyPressFcn',@keypressmisc,...
 	'Callback',@dirpopup);
 
-uparrow = [ ...
-	'  0     ';
-	' 000    ';
-	'00000   ';
-	'  0     ';
-	'  0     ';
-	'  0     ';
-	'  000000'];
-cmap = NaN(128,3);
-cmap(double('0'),:) = [0 0 0];
-uparrow_im = ind2rgb(double(uparrow),cmap);
+% The icon: 0 is black, and 1 becomes NaN, which is transparent.
+uparrow_im = repmat([ ...
+	1 1 0 1 1 1 1 1;
+	1 0 0 0 1 1 1 1;
+	0 0 0 0 0 1 1 1;
+	1 1 0 1 1 1 1 1;
+	1 1 0 1 1 1 1 1;
+	1 1 0 1 1 1 1 1;
+	1 1 0 0 0 0 0 0],[1 1 3]);
+uparrow_im(uparrow_im == 1) = NaN;
 up_dir_but = uicontrol('Style','pushbutton',...
 	'Position',[240 350 20 20],...
 	'CData',uparrow_im,...
@@ -1429,8 +1430,9 @@ if ispc
 		network_vol = '';
 	end
 else
-	c = textscan(p,'%s','delimiter','/');
-	c = [{filesep};c{1}(2:end)];
+	c = strsplit(p,'/');
+	c = c(~cellfun(@isempty,c));
+	c = [{filesep};c(:)];
 	network_vol = '';
 end
 end
