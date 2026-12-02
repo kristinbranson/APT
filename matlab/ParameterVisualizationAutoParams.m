@@ -34,6 +34,16 @@ classdef ParameterVisualizationAutoParams < ParameterVisualization
       end
       obj.setStage();
 
+      if obj.isRotationDataMissing_()
+        % The rotation range is a constant in this project, so no rotation
+        % data was collected and there is nothing to plot.  Say so.
+        if isempty(obj.hAx)
+          obj.hAx = nexttile(obj.hTile) ;
+        end
+        obj.grayOutAxes('No visualization: the rotation range is fixed when targets are aligned using trx.') ;
+        return
+      end
+
       [data,xstr,paramdata,paraminfo,titles] = obj.getData();
       nplot = size(data,1);
       if nplot > obj.maxNAxes,
@@ -163,6 +173,18 @@ classdef ParameterVisualizationAutoParams < ParameterVisualization
       end
 
     end
+
+    function result = isRotationDataMissing_(obj)
+      % Whether this is the rotation-range visualization and
+      % apt.compute_auto_params() collected no rotation data to plot, as when
+      % targets are aligned using trx and the rotation range is a constant.
+      if strcmpi(obj.fld, 'rrange')
+        rotationDataFieldNames = setdiff(fieldnames(obj.rrangedata), {'offset'}) ;
+        result = isempty(rotationDataFieldNames) ;
+      else
+        result = false ;
+      end
+    end  % function
 
     function clear(obj)
       clear@ParameterVisualization(obj);
