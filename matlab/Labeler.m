@@ -12399,6 +12399,12 @@ classdef Labeler < handle
         extendratio = limratio / axszratio ;
         ylim_AR_adjusted = centerpos(2) + [-1 1] * r(2) * extendratio ;
         xlim_AR_adjusted = xlim_raw ;
+      else
+        % Either the two ratios are equal, so there is nothing to adjust, or
+        % the frame has no labels, so the raw limits are nan (and are turned
+        % into infinite ones below).
+        xlim_AR_adjusted = xlim_raw ;
+        ylim_AR_adjusted = ylim_raw ;
       end
 
       % Determine dxlim, dylim
