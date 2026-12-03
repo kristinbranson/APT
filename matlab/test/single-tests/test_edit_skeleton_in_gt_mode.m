@@ -37,8 +37,12 @@ landmarkSpecs = LandmarkSpecs('parent', controller, 'lObj', labeler) ;
 figureCleanupObj = onCleanup(@()(delete(landmarkSpecs))) ;
 drawnow() ;
 
-% It shows the reference frame's own landmarks
-assert(isequaln(landmarkSpecs.pts, expectedPositions), ...
+% It shows the reference frame's own landmarks (an unlabeled landmark is
+% drawn at a random position, so only the labeled ones are compared)
+landmarkState = landmarkSpecs.parseLabelerState() ;
+isLandmarkLabeled = ~isnan(expectedPositions(:, 1)) ;
+assert(any(isLandmarkLabeled), 'Expected the reference frame to have labeled landmarks') ;
+assert(isequal(landmarkState.pts(isLandmarkLabeled, :), expectedPositions(isLandmarkLabeled, :)), ...
        'Expected the skeleton editor to show the landmarks of the reference frame') ;
 
 end  % function
