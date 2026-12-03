@@ -128,10 +128,10 @@ classdef LandmarkSpecs < handle
       frm = targetSpec.frm;
       iTgt = targetSpec.iTgt;
 
-      lpos = lObj.labelsGTaware;
-      s = lpos{iMov};
-      [~,p,~] = Labels.isLabeledFT(s,frm,iTgt);
-      pts = reshape(p,numel(p)/2,2);
+      % The reference frame's labels, from the movie list the frame belongs
+      % to, which need not be the current one: the frame can have been frozen
+      % in regular mode and the dialog opened in GT mode, or vice versa.
+      [~, pts] = lObj.labelPosIsLabeled(frm, iTgt, 'iMov', iMov, 'gtmode', targetSpec.gtmode) ;
       nan_pts = isnan(pts(:,1));
       max_p = repmat(max(pts,[],1),[size(pts,1),1]);
       min_p = repmat(min(pts,[],1),[size(pts,1),1]);

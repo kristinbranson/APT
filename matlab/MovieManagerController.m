@@ -425,7 +425,12 @@ classdef MovieManagerController < handle
       lObj = obj.labeler ;
       rows = obj.mmm_.moviesSelected ;
       isMultiView = lObj.nview > 1 ;
-      if isMultiView && numel(rows) == 1 && obj.isLabelerOutOfInitAndHasProject_()
+      % moviesSelected is only refreshed on user selection, so it can name a
+      % row the current movie list does not have: after a movie is removed, or
+      % after GT mode is toggled, which swaps the list for another.
+      isRowInList = isscalar(rows) && obj.isLabelerOutOfInitAndHasProject_() && ...
+                    rows >= 1 && rows <= size(lObj.movieFilesAllGTaware, 1) ;
+      if isMultiView && isRowInList
         movieSetData = lObj.movieFilesAllGTaware(rows,:)' ;
         obj.tblView.Data = obj.truncateMovieSetPaths_(movieSetData) ;
         obj.labelSet.Text = sprintf('Selected movieset %d', rows) ;
