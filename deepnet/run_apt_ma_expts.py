@@ -35,13 +35,36 @@ loc_file_str_neg = 'loc_neg.json'  # loc file with neg ROIs
 loc_file_str_inc = 'loc_neg_inc_{}.json'
 # Params for the algs that share another alg's trn pack but differ only in a network param. [first stage/single stage, second stage]
 alg_params = {'grone_hrformer': [{'mdn_backbone': '\\"hrformer\\"'}, {}],
+              'grone_hrnet': [{'mdn_backbone': '\\"hrnet\\"'}, {}],
               'dekr_hrformer': [{'mmpose_net': '\\"dekr\\"', 'mmpose_dekr_backbone': '\\"hrformer\\"'}, {}],
-              '2stageBBox_frcnn': [{'mmdetect_net': '\\"frcnn\\"'}, {}]}
+              '2stageBBox_frcnn': [{'mmdetect_net': '\\"frcnn\\"'}, {}],
+              '2stageBBox_hrformer': [{}, {'mmpose_net': '\\"hrformer\\"'}],
+              '2stageBBox_vitpose': [{}, {'mmpose_net': '\\"vitpose\\"'}],
+              '2stageHT_hrformer': [{}, {'mmpose_net': '\\"hrformer\\"'}],
+              '2stageHT_hrnet_hrformer': [{'mdn_backbone': '\\"hrnet\\"'}, {'mmpose_net': '\\"hrformer\\"'}],
+              '2stageHT_hrnet_grone_hrnet': [{'mdn_backbone': '\\"hrnet\\"'}, {'mdn_backbone': '\\"hrnet\\"'}],
+              '2stageBBox_grone_hrnet': [{}, {'mdn_backbone': '\\"hrnet\\"'}],
+                'openpose_4x':[{'op_hires_ndeconv':2}],
+              'cid': [{'mmpose_net': '\\"cid\\"'}, {}],
+            'dekr': [{'mmpose_net': '\\"dekr\\"'}, {}],
+              }
+
 alg_names = ['2stageHT_hrnet_grone_hrnet', '2stageHT_hrnet_hrformer','2stageBBox_hrformer','2stageBBox_grone_hrnet','2stageBBox','2stageBBox_frcnn', 'grone', 'grone_hrnet' ,'grone_hrformer','openpose','openpose_4x','cid','dekr','dekr_hrformer']#,'2stageBBox_vitpose']
 cache_dir = '/groups/branson/bransonlab/mayank/apt_cache_2'
 run_dir = '/groups/branson/bransonlab/mayank/APT/deepnet'
 n_round_inc = 8
 n_min_inc = 10
+
+
+def create_sleap_trnpacks(out_base='/groups/branson/home/kabram/temp/ma_expts', names=None):
+    """Creates the trn packs (loc.json, conf_nocrop.json for each conf dir) and the test pack (gt_packdir_sleap)
+    for the SLEAP datasets from the SLEAP coco files in apt_cache_2/sleap. The other datasets' packs come from
+    the matlab script above. Layout: <out_base>/sleap_<name>/{trn_packdir_trn,trn_packdir_trnval,gt_packdir_sleap}
+    names: subset of the SLEAP datasets (mice_of, mice_hc, bees, gerbils, fly13). Default all.
+    The packs can be checked against the SLEAP configs and dbs with script_sleap_trnpack.py conf / db."""
+    import script_sleap_trnpack as sp
+    defs = sp.load_sleap_defs()
+    sp.make_packs(defs, out_base, names or defs['names'])
 
 
 def get_gt_db_file(proj_name, view):
@@ -80,17 +103,7 @@ class ma_expt(object):
                            #('openpose','crop'):[{'rescale':2},{}],
 #                            ('openpose','crop'):[{'rescale':2}],
                            #('openpose','nocrop'):[{'rescale':4,'batch_size':4}]
-                ('openpose_4x',):[{'op_hires_ndeconv':2}],
-                ('2stageBBox_hrformer',):[{},{'mmpose_net':'\\"hrformer\\"'}],
-                ('2stageBBox_vitpose',): [{}, {'mmpose_net': '\\"vitpose\\"'}],
-                ('2stageHT_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-                ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
-                ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet':True}],
-                ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet':True}],
-                ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
                 ('cid','nocrop'):[{'batch_size': 4,'dl_steps':200000}, {}],
-                ('grone_hrnet',):[{'mdn_use_hrnet':True},{}],
-                ('dekr',):[{'mmpose_net':'\\"dekr\\"'},{}],
                 ('dekr','nocrop'):[{'batch_size':2,'dl_steps':400000},{}],
                 ('grone','nocrop'):[{'batch_size':4,'dl_steps':200000},{}],
                 ('grone_hrnet', 'nocrop'): [{'batch_size': 4, 'dl_steps': 200000}, {}],
@@ -116,15 +129,6 @@ class ma_expt(object):
             #                ('openpose', 'crop'): [{'rescale': 2}]
                 ():[{'link_id_rescale':0.5},{'rescale':0.5}],
                 ('crop',):[{'rescale':0.5},{}],
-                ('openpose_4x', ):[{'op_hires_ndeconv': 2},{}],
-                ('grone_hrnet',): [{'mdn_use_hrnet': True}, {}],
-                ('dekr',): [{'mmpose_net': '\\"dekr\\"'}, {}],
-                ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet':True}],
-                ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet':True}],
-                ('2stageBBox_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-                ('2stageBBox_vitpose',): [{}, {'mmpose_net': '\\"vitpose\\"'}],
-                ('2stageHT_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-                ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
 
             }
             self.ex_db = '/groups/branson/bransonlab/mayank/apt_cache_2/alice_ma/mdn_joint_fpn/view_0/2stageHT_nocrop_second_12072023/train_TF.json'
@@ -141,17 +145,7 @@ class ma_expt(object):
             self.train_dstr = '01122026'
             self.crop_types = ('crop',)
             self.mask_types = ('mask', )
-            self.params = {('dekr',): [{'mmpose_net': '\\"dekr\\"'}, {}],
-                           ('cid',): [{'mmpose_net': '\\"cid\\"'}, {}],
-            ('openpose_4x',): [{'op_hires_ndeconv': 2}, {}],
-            ('grone_hrnet',): [{'mdn_use_hrnet': True}, {}],
-            ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet': True}],
-            ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet': True}],
-            ('2stageBBox_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-            ('2stageBBox_vitpose',): [{}, {'mmpose_net': '\\"vitpose\\"'}],
-            ('2stageHT_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-            ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
-                           }
+            self.params = {}
             self.ex_db = None  # set once a train_TF.json exists. Needed only for show_results
             self.n_pts = 4
             self.dropoff = 0.4
@@ -167,16 +161,13 @@ class ma_expt(object):
             self.crop_types = ('nocrop', )
             self.mask_types = ('nomask', )
             self.params = {('dekr',): [{'mmpose_net': '\\"dekr\\"'}, {}],
-                           ('cid',): [{'mmpose_net': '\\"cid\\"'}, {}],
-            ('openpose_4x',): [{'op_hires_ndeconv': 2}, {}],
-            ('grone_hrnet',): [{'mdn_use_hrnet': True}, {}],
-            ('2stageHT_hrnet_grone_hrnet',): [{'mdn_use_hrnet': True}, {'mdn_use_hrnet': True}],
-            ('2stageBBox_grone_hrnet',): [{}, {'mdn_use_hrnet': True}],
-            ('2stageBBox_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-            ('2stageBBox_vitpose',): [{}, {'mmpose_net': '\\"vitpose\\"'}],
-            ('2stageHT_hrformer',): [{}, {'mmpose_net': '\\"hrformer\\"'}],
-            ('2stageHT_hrnet_hrformer',): [{'mdn_use_hrnet': True}, {'mmpose_net': '\\"hrformer\\"'}],
-                           }
+                ('dekr_hrformer',): [{'batch_size':4,'dl_steps':200000}, {}],
+                ('grone',): [{'batch_size':4,'dl_steps':200000}, {}],
+                ('grone_hrformer',): [{'batch_size':4,'dl_steps':200000}, {}],
+                ('grone_hrnet',): [{'batch_size':4,'dl_steps':200000}, {}],
+                ('2stageHT_hrnet_grone_hrnet',):[{},{'multi_pad':1.75}],
+                ('2stageHT_hrnet_hrformer',):[{},{'multi_pad':1.75}],
+                               }
             self.ex_db = None  # set once a train_TF.json exists. Needed only for show_results
             self.n_pts = 16
             self.dropoff = 0.4
