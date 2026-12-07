@@ -1311,8 +1311,14 @@ def create_conf_json(lbl_file, view, name, cache_dir=None, net_type='unet', conf
         set_all(conf, dt_params['MultiAnimal']['Track'])
         if 'TrackletStitch' in dt_params['MultiAnimal']['Track']:
             set_all(conf, dt_params['MultiAnimal']['Track']['TrackletStitch'])            
-    if 'Detect' in dt_params['MultiAnimal']:
+    # modernize_params moves MultiAnimal.Detect to MultiAnimalDetect, so test for the latter.
+    # Testing for 'Detect' in MultiAnimal never fires after modernization, which silently
+    # dropped multi_only_ht (and the other detection parameters) from the json config.
+    if 'MultiAnimalDetect' in dt_params:
         set_all(conf, dt_params['MultiAnimalDetect'])
+    if second_stage:
+        # multi_only_ht describes the first stage; the second stage is trained on all points
+        conf.multi_only_ht = False
 
     if second_stage:
         # The second stage of a two-stage tracker is top-down: it sees a single animal
@@ -2120,7 +2126,8 @@ def db_from_trnpack_ht(conf, out_fns, nsamples=None, val_split=None):
         cur_occ = cur_occ.astype('float')
 
         cur_roi = np.reshape(cur_t['roi'], [conf.nviews, 2, 4, ntgt])
-        cur_roi = np.transpose(cur_roi[conf.view, ...], [2, 1, 0])
+        # roi is 1-based like pabs; db_from_trnpack also converts it to 0-based.
+        cur_roi = np.transpose(cur_roi[conf.view, ...], [2, 1, 0]) - 1
 
         sndx = cur_t['split']
         if type(sndx) == list:
@@ -2139,13 +2146,24 @@ def db_from_trnpack_ht(conf, out_fns, nsamples=None, val_split=None):
             if conf.use_ht_trx:
                 ht_locs = cur_locs[ndx, conf.ht_pts, :].copy()
                 ctr = ht_locs.mean(axis=0)
-                theta = np.arctan2(ht_locs[0, 1] - ht_locs[1, 1], ht_locs[0, 0] - ht_locs[1, 0])
-                # Size the crop the way tracking does.  There, stage 1 predicts only head and
-                # tail, so get_trx_info derives a from the head-tail distance and get_patch_trx
-                # turns that into the scaling box.  Scaling by the labeled roi instead would
-                # train the second stage at a different scale than we track at.
-                a = np.linalg.norm(ht_locs[0] - ht_locs[1]) / 4
-                cur_bbox = multiResData.bbox_from_trx_params(conf, ctr[0], ctr[1], theta, a)
+                if np.any(np.isnan(ctr)):
+                    # Head or tail not labeled (same fallback as SLEAP's head-tail second stage):
+                    # center on the mean of the labeled points, no rotation, and scale by the
+                    # labeled roi.  Animals with no labeled points at all are skipped.
+                    ctr = np.nanmean(cur_locs[ndx], axis=0) if not np.all(np.isnan(cur_locs[ndx])) else ctr
+                    if np.any(np.isnan(ctr)):
+                        continue
+                    theta = 0.
+                    cur_bbox = np.array([np.nanmin(cur_roi[ndx][:, 0]), np.nanmin(cur_roi[ndx][:, 1]),
+                                         np.nanmax(cur_roi[ndx][:, 0]), np.nanmax(cur_roi[ndx][:, 1])])
+                else:
+                    theta = np.arctan2(ht_locs[0, 1] - ht_locs[1, 1], ht_locs[0, 0] - ht_locs[1, 0])
+                    # Size the crop the way tracking does.  There, stage 1 predicts only head and
+                    # tail, so get_trx_info derives a from the head-tail distance and get_patch_trx
+                    # turns that into the scaling box.  Scaling by the labeled roi instead would
+                    # train the second stage at a different scale than we track at.
+                    a = np.linalg.norm(ht_locs[0] - ht_locs[1]) / 4
+                    cur_bbox = multiResData.bbox_from_trx_params(conf, ctr[0], ctr[1], theta, a)
             elif conf.use_bbox_trx:
                 assert not conf.trx_align_theta, 'Aligning with theta should be off for bbox based top-down tracking'
                 ctr = cur_roi[ndx].mean(axis=0)
