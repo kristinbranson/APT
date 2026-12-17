@@ -51,7 +51,7 @@ def augment_with_flip(mmpose_config_file, mmpose_net, imsz, image_wh):
     if stage['type'] in ['LoadImage', 'GenerateTarget', 'BottomupGetHeatmapMask', 'PackPoseInputs']:
       continue
     stage = dict(stage)
-    if stage['type'] == 'RandomFlip':
+    if stage['type'] in ['RandomFlip', 'APTBottomupRandomFlip']:
       stage['prob'] = 1.
     stages.append(stage)
   image_width, image_height = image_wh

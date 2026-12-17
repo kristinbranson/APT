@@ -26,6 +26,8 @@ from mmengine.hooks import Hook
 from mmengine.config import Config
 from mmpose.datasets.datasets import BaseCocoStyleDataset as TopDownCocoDataset
 from mmpose.apis import init_model
+from mmpose.datasets.transforms.common_transforms import RandomFlip
+from mmpose.registry import TRANSFORMS
 from mmengine.registry import init_default_scope
 from mmengine.dataset import Compose, pseudo_collate
 
@@ -419,7 +421,7 @@ def create_mmpose_cfg(conf, mmpose_config_file, run_name):
         # Remove some of the transforms.
         in_pipe = cfg[pname]
         cfg[pname] = [ii for ii in in_pipe if ii.type not in ['RandomHalfBody']]
-        move_flip_before_bottomup_affine_bang(cfg[pname])
+        use_input_size_wh_flip_bang(cfg[pname])
 
         if conf.get('mmpose_use_apt_augmentation', False):
             # substitute their augmentation pipeline with ours
@@ -474,7 +476,7 @@ def create_mmpose_cfg(conf, mmpose_config_file, run_name):
                 # p.rot_prob = 1.
                 sfactor = 1 / conf.scale_factor_range if (conf.scale_factor_range < 1) else conf.scale_factor_range
                 p.scale_factor = sfactor - 1
-            elif p.type in ['RandomFlip', 'BottomUpRandomFlip']:
+            elif p.type in ['RandomFlip', 'BottomUpRandomFlip', 'APTBottomupRandomFlip']:
                 p.prob = 0.5 if (conf.horz_flip or conf.vert_flip) else 0.
             elif p.type == 'RandomHalfBody':
                 p.prob = 0.0
@@ -693,23 +695,37 @@ def set_BottomupResize_size_factor_bang(pipeline: list[mmengine.config.config.Co
             stage['size_factor'] = new_size_factor
 
 
-def move_flip_before_bottomup_affine_bang(pipeline: list[mmengine.config.config.ConfigDict]):
+@TRANSFORMS.register_module(force=True)
+class APTBottomupRandomFlip(RandomFlip):
     '''
-    Moves a RandomFlip that follows BottomupRandomAffine to just before it.
+    RandomFlip for the bottom-up pipelines (dekr, cid) that reads results['input_size'] as (w, h).
     mmpose's RandomFlip mirrors keypoints about results['input_size'], which it unpacks as (h, w), but
     BottomupRandomAffine sets input_size to (w, h). With a non-square network input that put every
     flipped sample's keypoints (and so all its targets) |w - h| pixels away from the image content, so
-    bottom-up nets (dekr, cid) trained on misaligned targets half the time. Before the affine,
-    input_size is not set yet and RandomFlip uses the true image shape.
+    bottom-up nets trained on misaligned targets half the time.
+    The flip has to stay after the affine: BottomupGetHeatmapMask warps the loss mask and then flips it.
+    '''
+
+    def transform(self, results):
+        if 'input_size' not in results:
+            return super().transform(results)
+        width, height = results['input_size']
+        results['input_size'] = (height, width)
+        results = super().transform(results)
+        results['input_size'] = (width, height)
+        return results
+
+
+def use_input_size_wh_flip_bang(pipeline: list[mmengine.config.config.ConfigDict]):
+    '''
+    Replaces the RandomFlip of a bottom-up pipeline (one with a BottomupRandomAffine) with APTBottomupRandomFlip.
     The "_bang" in the name indicates that it modifies pipeline in place.
     '''
-    types = [stage['type'] for stage in pipeline]
-    if 'BottomupRandomAffine' not in types or 'RandomFlip' not in types:
+    if 'BottomupRandomAffine' not in [stage['type'] for stage in pipeline]:
         return
-    affine_index = types.index('BottomupRandomAffine')
-    flip_index = types.index('RandomFlip')
-    if flip_index > affine_index:
-        pipeline.insert(affine_index, pipeline.pop(flip_index))
+    for stage in pipeline:
+        if stage['type'] == 'RandomFlip':
+            stage['type'] = 'APTBottomupRandomFlip'
 
 
 class Pose_mmpose(PoseCommon_pytorch.PoseCommon_pytorch):
