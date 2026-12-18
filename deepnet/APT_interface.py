@@ -1395,7 +1395,11 @@ def create_conf_json(lbl_file, view, name, cache_dir=None, net_type='unet', conf
     delattr(conf,'normalize')
     conf.save_td_step = conf.display_step
     if conf.is_multi:
-        conf.max_n_animals = int(np.ceil(conf.max_n_animals_user*1.25))
+        track_params = dt_params['MultiAnimal'].get('Track', {})
+        is_legacy_max_n = ('max_n_animals' in track_params) and ('max_n_animals_user' not in track_params) and (conf.max_n_animals_user == 1.)
+        if not is_legacy_max_n:
+            # A project saved before max_n_animals_user existed has Track.max_n_animals as the detection count already
+            conf.max_n_animals = int(np.ceil(conf.max_n_animals_user*1.25))
     else:
         conf.max_n_animals = 1
 
