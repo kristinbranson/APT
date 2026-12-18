@@ -1555,6 +1555,9 @@ class Pose_multi_mdn_joint_torch(PoseCommon_pytorch.PoseCommon_pytorch):
 
     def __init__(self,conf,**kwargs):
         super(Pose_multi_mdn_joint_torch, self).__init__(conf, **kwargs)
+        if conf.get('mdn_use_hrnet', False) and conf.get('mdn_backbone', 'resnet50').startswith('resnet'):
+            # models trained before mdn_backbone existed selected hrnet with mdn_use_hrnet alone
+            conf.mdn_backbone = 'hrnet'
         if conf.get('mdn_backbone','resnet50').startswith('resnet'): #not conf.get('mdn_use_hrnet',False): # resnet50
             self.fpn_joint_layer = self.conf.get('mdn_joint_layer_num',3)
             self.fpn_ref_layer  = self.conf.get('mdn_joint_ref_layer_num',0)
@@ -1624,10 +1627,13 @@ class Pose_multi_mdn_joint_torch(PoseCommon_pytorch.PoseCommon_pytorch):
             return 0.05
         try:
             ims, pts = PoseTools.read_coco(tfile)
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, ValueError):
             # a model trained before the switch to coco-format training
-            # databases has a train file in the old format; as above, the
-            # value doesn't matter during inference
+            # databases has a train file in the old format; some older
+            # multi_only_ht train files also have a categories/annotation
+            # keypoint-count mismatch (see commit 5d8a1ebc) and raise
+            # ValueError instead. As above, the value doesn't matter during
+            # inference.
             logging.info(f'{tfile} is not in coco format; using default ref noise')
             return 0.05
         occ = pts[...,2]
