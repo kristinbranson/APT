@@ -1,0 +1,30 @@
+FROM tensorflow/tensorflow:1.15.2-gpu-py3
+LABEL maintainer "kabram@janelia.hhmi.org"
+
+ENV DEBIAN_FRONTEND=noninteractive 
+# for tzdata
+
+RUN pip install --upgrade pip \
+&& pip install opencv-python  \
+&& pip install keras==2.2.4 matplotlib \
+	&& pip install ipython imageio h5py EasyDict scipy future scikit-image hdf5storage \
+&& pip install clize packaging ruamel.yaml statsmodels tqdm\
+    &&  apt-get update  \ 
+    &&  apt-get install -y vim \ 
+    &&  apt-get install -y python-tk python3-tk tcl-dev tk-dev\ 
+    &&  apt-get install -y software-properties-common \ 
+    &&  apt-get install -y gdebi \ 
+    &&  add-apt-repository ppa:jonathonf/ffmpeg-4 \ 
+    &&  apt-get update \ 
+    &&  apt-get install -y ffmpeg x264 x265 
+RUN	 apt-get install -y libxtst6 git
+RUN apt install -y python3-pip	
+RUN pip install imgaug deepposekit sklearn promise ordereddict func-timeout tfrecord
+RUN wget https://developer.nvidia.com/compute/cuda/10.1/Prod/local_installers/cuda-repo-ubuntu1604-10-1-local-10.1.105-418.39_1.0-1_amd64.deb \
+	&& dpkg -i cuda-repo-ubuntu1604-10-1-local-10.1.105-418.39_1.0-1_amd64.deb \
+	&& gdebi /var/cuda-repo-10-1-local-10.1.105-418.39/cuda-toolkit-10-1_10.1.105-1_amd64.deb
+	&& rm -rf /var/cuda-repo-10-1-local-10.1.105-418.39
+RUN pip install torch==1.6.0+cu101 torchvision==0.7.0+cu101 -f https://download.pytorch.org/whl/torch_stable.html
+
+# Define default command.
+CMD ["bash"]

@@ -1,0 +1,15 @@
+chumpy
+dataclasses; python_version == '3.6'
+json_tricks
+#matplotlib
+munkres
+#numpy
+#opencv-python
+pillow
+scipy
+torchvision
+xtcocotools>=1.6
+poseval@git+https://github.com/svenkreiss/poseval.git
+onnx
+onnxruntime
+smplx

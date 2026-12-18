@@ -1,0 +1,19 @@
+FROM tensorflow/tensorflow:1.13.1-gpu
+LABEL maintainer "kabram@janelia.hhmi.org"
+
+#2.7
+ENV PYTHON_VERSION 2.7
+
+# Install all dependencies for OpenCV 3.2
+RUN apt-get -y update && apt-get -y install libsm6 libxext6 libxrender-dev\
+	&& pip install --upgrade pip \
+	&& pip install opencv-python  \
+	&& pip install keras==2.2.4 matplotlib \
+	&& pip install imageio h5py EasyDict future scikit-image hdf5storage \
+	&& apt-get install -y ffmpeg x264 x265 \
+	&&  apt-get install -y tcl-dev tk-dev python-tk python3-tk \
+    &&  apt-get install -y vim \ 
+    &&  apt-get install -y ffmpeg libav-tools x264 x265  
+
+# Define default command.
+CMD ["bash"]
