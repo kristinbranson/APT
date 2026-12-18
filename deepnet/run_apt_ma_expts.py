@@ -38,6 +38,10 @@ alg_params = {'grone_hrformer': [{'mdn_backbone': '\\"hrformer\\"'}, {}],
               'grone_hrnet': [{'mdn_backbone': '\\"hrnet\\"'}, {}],
               'dekr_hrformer': [{'mmpose_net': '\\"dekr\\"', 'mmpose_dekr_backbone': '\\"hrformer\\"'}, {}],
               '2stageBBox_frcnn': [{'mmdetect_net': '\\"frcnn\\"'}, {}],
+              '2stageBBox_frcnn_hrformer': [{'mmdetect_net': '\\"frcnn\\"'}, {'mmpose_net': '\\"hrformer\\"'}],
+              # detectors trained on images blanked outside the labeled regions, with an unmasked loss. First stage only
+              '2stageBBox_inmask': [{'multi_use_mask': True, 'multi_loss_mask': False}, {}],
+              '2stageBBox_frcnn_inmask': [{'mmdetect_net': '\\"frcnn\\"', 'multi_use_mask': True, 'multi_loss_mask': False}, {}],
               '2stageBBox_hrformer': [{}, {'mmpose_net': '\\"hrformer\\"'}],
               '2stageBBox_vitpose': [{}, {'mmpose_net': '\\"vitpose\\"'}],
               '2stageHT_hrformer': [{}, {'mmpose_net': '\\"hrformer\\"'}],
@@ -49,8 +53,30 @@ alg_params = {'grone_hrformer': [{'mdn_backbone': '\\"hrformer\\"'}, {}],
             'dekr': [{'mmpose_net': '\\"dekr\\"'}, {}],
               }
 
-alg_names = ['2stageHT_hrnet_grone_hrnet', '2stageHT_hrnet_hrformer','2stageBBox_hrformer','2stageBBox_grone_hrnet','2stageBBox','2stageBBox_frcnn', 'grone', 'grone_hrnet' ,'grone_hrformer','openpose','openpose_4x','cid','dekr','dekr_hrformer']#,'2stageBBox_vitpose']
+alg_names = ['2stageHT', '2stageHT_hrnet_grone_hrnet', '2stageHT_hrnet_hrformer',
+                   '2stageBBox_grone_hrnet', '2stageBBox', '2stageBBox_hrformer', '2stageBBox_frcnn', '2stageBBox_frcnn_hrformer',
+             'grone','grone_hrnet', 'grone_hrformer',
+             'cid', 'dekr', 'dekr_hrformer'] #              'openpose', 'openpose_4x',
+# BBox detectors trained with multi_use_mask, only for the datasets that list them in their alg_names. They share the
+# 2stageBBox pack and the second stage of the plain 2stageBBox chain
+inmask_alg_names = ['2stageBBox_inmask', '2stageBBox_frcnn_inmask']
+
+# SLEAP datasets. Data types are sleap_<name> (trained on train, validated on val) and sleap_<name>_trnval (trained on
+# train+val), see create_sleap_trnpacks() and ma_expt.link_sleap_models()
+
+sleap_names = ['mice_of', 'mice_hc', 'bees', 'gerbils', 'fly13']
+sleap_base_dir = '/groups/branson/home/kabram/temp/ma_expts'
+sleap_job_dir = '/groups/branson/home/kabram/del'  # logs of the jobs that trained the SLEAP models
+# Per-dataset overrides of the SLEAP conf params, for runs that need a smaller batch to fit on the GPU
+sleap_param_overrides = {('mice_hc', 'grone_hrformer'): {'batch_size': 2, 'dl_steps': 800000},
+                         ('gerbils', 'grone_hrformer'): {'batch_size': 2, 'dl_steps': 800000},
+                         ('mice_hc', 'dekr_hrformer'): {'batch_size': 2, 'dl_steps': 800000},
+                         ('gerbils', 'dekr_hrformer'): {'batch_size': 2, 'dl_steps': 800000},
+                         ('fly13', 'dekr_hrformer'): {'batch_size': 2, 'dl_steps': 800000}}
+
+
 cache_dir = '/groups/branson/bransonlab/mayank/apt_cache_2'
+sleap_cache_dir = os.path.join(cache_dir, 'sleap')  # where the SLEAP models were trained
 run_dir = '/groups/branson/bransonlab/mayank/APT/deepnet'
 n_round_inc = 8
 n_min_inc = 10
@@ -77,6 +103,82 @@ def get_gt_db_file(proj_name, view):
     raise FileNotFoundError(f'No train_db.json or train_TF.json in {gt_dir}. Run create_gt_db first')
 
 
+# Per-keypoint OKS sigmas of ChimpACT's own pose metric (mmpose leipzigchimp.py), in the keypoint order of
+# ChimpACT_*_coco.json (hip, r_knee, r_ankle, l_knee, l_ankle, neck, upper_lip, lower_lip, r_eye, l_eye, r_shoulder,
+# r_elbow, r_wrist, l_shoulder, l_elbow, l_wrist)
+chimpact_oks_sigmas = [0.026, 0.083, 0.089, 0.083, 0.089, 0.026, 0.026, 0.026, 0.026, 0.026, 0.179, 0.072, 0.062, 0.179, 0.072, 0.062]
+
+
+def coco_keypoint_map(gt_locs, pred_locs, pred_conf, sigmas):
+    """Computes the COCO keypoint mAP (OKS based) of multi-animal predictions.
+    gt_locs, pred_locs: [frame x animal x point x 2], nan (or < -1000 for gt_locs) for missing animals and points.
+    pred_conf: [frame x animal x point] confidences, or None. An animal's score is the mean over its predicted points.
+    sigmas: OKS sigma per point. As in the frontend (compute_coco_map_list) the gt box and area come from the extent
+    of the labeled points."""
+    try:
+        from xtcocotools.coco import COCO
+        from xtcocotools.cocoeval import COCOeval
+    except ImportError:
+        from pycocotools.coco import COCO
+        from pycocotools.cocoeval import COCOeval
+
+    gt_locs = np.array(gt_locs, dtype=float)
+    gt_locs[gt_locs < -1000] = np.nan
+    pred_locs = np.array(pred_locs, dtype=float)
+    pt_count = gt_locs.shape[2]
+    sigmas = np.full(pt_count, sigmas) if np.isscalar(sigmas) else np.array(sigmas, dtype=float)
+    assert len(sigmas) == pt_count, f'{len(sigmas)} sigmas for {pt_count} points'
+
+    images = []
+    gt_anns = []
+    dt_anns = []
+    for frame in range(gt_locs.shape[0]):
+        images.append({'id': frame + 1, 'file_name': f'frame_{frame}.png'})
+        for animal in range(gt_locs.shape[1]):
+            locs = gt_locs[frame, animal]
+            is_labeled = ~np.any(np.isnan(locs), axis=-1)
+            if not np.any(is_labeled):
+                continue
+            x_min, y_min = locs[is_labeled].min(axis=0)
+            x_max, y_max = locs[is_labeled].max(axis=0)
+            width = max(x_max - x_min, 1.)
+            height = max(y_max - y_min, 1.)
+            keypoints = np.concatenate([np.where(is_labeled[:, None], locs, 0.), 2 * is_labeled[:, None]], axis=1)
+            gt_anns.append({'id': len(gt_anns) + 1, 'image_id': frame + 1, 'category_id': 1,
+                            'keypoints': keypoints.flatten().tolist(), 'num_keypoints': int(is_labeled.sum()),
+                            'bbox': [float(x_min), float(y_min), float(width), float(height)],
+                            'area': float(width * height), 'iscrowd': 0})
+        for animal in range(pred_locs.shape[1]):
+            locs = pred_locs[frame, animal].copy()
+            is_good = ~np.any(np.isnan(locs), axis=-1)
+            if not np.any(is_good):
+                continue
+            conf = np.ones(pt_count) if pred_conf is None else np.array(pred_conf[frame, animal], dtype=float)
+            conf[~np.isfinite(conf)] = 0.
+            locs[~is_good] = 0.
+            conf[~is_good] = 0.
+            keypoints = np.concatenate([locs, conf[:, None]], axis=1)
+            dt_anns.append({'image_id': frame + 1, 'category_id': 1, 'keypoints': keypoints.flatten().tolist(),
+                            'score': float(conf[is_good].mean())})
+
+    categories = [{'id': 1, 'name': 'animal', 'keypoints': [f'pt{i}' for i in range(pt_count)], 'skeleton': []}]
+    coco_gt = COCO()
+    coco_gt.dataset = {'images': images, 'annotations': gt_anns, 'categories': categories}
+    coco_gt.createIndex()
+    coco_dt = coco_gt.loadRes(dt_anns)
+    try:
+        coco_eval = COCOeval(coco_gt, coco_dt, 'keypoints', sigmas=sigmas)
+    except TypeError:
+        coco_eval = COCOeval(coco_gt, coco_dt, 'keypoints')
+        coco_eval.params.kpt_oks_sigmas = sigmas
+    # maxDets stays at the library default of 20, because summarize() looks up that value for keypoints
+    coco_eval.evaluate()
+    coco_eval.accumulate()
+    coco_eval.summarize()
+    stat_names = ['AP', 'AP50', 'AP75', 'AP_medium', 'AP_large', 'AR', 'AR50', 'AR75', 'AR_medium', 'AR_large']
+    return {name: float(val) for name, val in zip(stat_names, coco_eval.stats)}
+
+
 class ma_expt(object):
 
     bdir = None
@@ -85,6 +187,8 @@ class ma_expt(object):
     crops = None
     name = None
     imsz = None
+    alg_names = alg_names  # algs of this data type. The SLEAP data types have their own
+    ex_im_id = 0
 
     def __init__(self, data_type):
         self.name = data_type
@@ -122,6 +226,7 @@ class ma_expt(object):
             self.train_dstr = '12072023' #'23022022'#'14022022'
             self.crop_types = ('crop', 'nocrop')
             self.mask_types = ('mask', )
+            self.alg_names = alg_names + inmask_alg_names
             self.params = { #('2stageHT', 'nocrop'): [{'rescale': 2}, {}],
             #                ('2stageBBox',): [{'batch_size': 3}, {}],
                            #('grone', 'nocrop'): [{'rescale': 2},{}],
@@ -143,10 +248,11 @@ class ma_expt(object):
             self.dstr = '01122026'
             self.imsz = (2048, 4696)
             self.train_dstr = '01122026'
-            self.crop_types = ('crop',)
+            self.crop_types = ('crop','nocrop')
             self.mask_types = ('mask', )
+            self.alg_names = alg_names + inmask_alg_names
             self.params = {}
-            self.ex_db = None  # set once a train_TF.json exists. Needed only for show_results
+            self.ex_db = '/groups/branson/bransonlab/mayank/apt_cache_2/RatCityFullSizeRT/mdn_joint_fpn/view_0/2stageHT_hrnet_grone_hrnet_nocrop_second_01122026/train_db.json'
             self.n_pts = 4
             self.dropoff = 0.4
             self.cond_file = None  # no conditions for ratcity yet
@@ -156,7 +262,7 @@ class ma_expt(object):
             # /groups/branson/bransonlab/mayank/APT/script_ma_expts_labels.m
             self.bdir = '/groups/branson/home/kabram/temp/ma_expts/chimpact'
             self.dstr = '01122026'
-            self.imsz = (576, 720)
+            self.imsz = (736, 1280)
             self.train_dstr = '01122026'
             self.crop_types = ('nocrop', )
             self.mask_types = ('nomask', )
@@ -168,12 +274,33 @@ class ma_expt(object):
                 ('2stageHT_hrnet_grone_hrnet',):[{},{'multi_pad':1.75}],
                 ('2stageHT_hrnet_hrformer',):[{},{'multi_pad':1.75}],
                                }
-            self.ex_db = None  # set once a train_TF.json exists. Needed only for show_results
+            self.ex_db = '/groups/branson/bransonlab/mayank/apt_cache_2/chimpAct/mdn_joint_fpn/view_0/2stageBBox_grone_hrnet_nocrop_second_01122026/train_db.json'
+            self.ex_im_id = 30939
             self.n_pts = 16
             self.dropoff = 0.4
             self.cond_file = '/groups/branson/home/kabram/temp/ma_expts/chimpact/chimpact_conditions.mat'  # conditions: val, test
+        elif data_type.startswith('sleap_'):
+            # Inputs are generated by create_sleap_trnpacks(). The models are linked by link_sleap_models()
+            base = data_type[len('sleap_'):]
+            self.sleap_split = 'trnval' if base.endswith('_trnval') else 'trn'
+            self.sleap_name = base[:-len('_trnval')] if base.endswith('_trnval') else base
+            assert self.sleap_name in sleap_names, f'Unknown SLEAP dataset {self.sleap_name}'
+            self.bdir = os.path.join(sleap_base_dir, 'sleap_' + self.sleap_name)
+            self.dstr = self.sleap_split
+            self.train_dstr = self.sleap_split
+            self.crop_types = ('nocrop', )
+            self.mask_types = ('nomask', )
+            conf_json = pt.json_load(os.path.join(self.bdir, f'trn_packdir_{self.dstr}', 'grone', 'conf_nocrop.json'))
+            self.imsz = (conf_json['MovieInfo']['NumRows'], conf_json['MovieInfo']['NumCols'])
+            self.n_pts = conf_json['Config']['NumLabelPoints']
+            self.params = self.get_sleap_params()
+            self.ex_db = os.path.join(sleap_cache_dir, self.sleap_name, 'test_TF.json')  # for show_results
+            self.dropoff = 0.4
+            self.cond_file = None  # no conditions. Results are on the test set for both splits
         self.trnp_dir = os.path.join(self.bdir,f'trn_packdir_{self.dstr}')
         self.gt_dir = os.path.join(self.bdir,f'gt_packdir_{self.dstr}')
+        if data_type.startswith('sleap_'):
+            self.gt_dir = os.path.join(self.bdir, 'gt_packdir_sleap')
         self.log_dir = os.path.join(self.bdir,'log')
         self.im_dir = os.path.join(self.bdir,'sample_ims')
         self.trk_dir = os.path.join(self.bdir,'trks')
@@ -330,7 +457,7 @@ class ma_expt(object):
                 pickle.dump(neg_info,f)
 
 
-        for alg in alg_names:
+        for alg in self.alg_names:
             in_loc = os.path.join(self.trnp_dir, alg, loc_file_str)
             out_loc = os.path.join(self.trnp_dir, alg, loc_file_str_neg)
             try:
@@ -390,7 +517,7 @@ class ma_expt(object):
             with open(save_file,'wb') as f:
                 pickle.dump([sel_fr,sel_starts],f)
 
-        for alg in alg_names:
+        for alg in self.alg_names:
             in_loc = os.path.join(self.trnp_dir, alg, loc_file_str)
             out_loc = os.path.join(self.trnp_dir, alg, loc_file_str_neg)
             A = pt.json_load(in_loc)
@@ -435,7 +562,8 @@ class ma_expt(object):
             alg_use = 'dekr'
         if alg.startswith('openpose'):
             alg_use = 'openpose'
-        if alg == '2stageBBox_hrformer' or alg=='2stageBBox_vitpose' or alg=='2stageBBox_grone_hrnet' or alg=='2stageBBox_frcnn':
+        if alg in ('2stageBBox_hrformer', '2stageBBox_vitpose', '2stageBBox_grone_hrnet', '2stageBBox_frcnn',
+                   '2stageBBox_frcnn_hrformer') + tuple(inmask_alg_names):
             alg_use = '2stageBBox'
         if alg.startswith('2stageHT'):
             alg_use = '2stageHT'
@@ -485,7 +613,7 @@ class ma_expt(object):
 
     def get_types(self,t_types):
         all_types = []
-        for alg in alg_names:
+        for alg in self.alg_names:
             for stg in ['first', 'second']:
                 if not alg.startswith('2stage') and stg == 'second':
                     continue
@@ -519,14 +647,138 @@ class ma_expt(object):
                 continue
             elif set(('2stageBBox_frcnn', 'crop')).issubset(set(cur_type)):
                 continue
+            elif set(('2stageBBox_frcnn_hrformer', 'crop')).issubset(set(cur_type)):
+                continue
+            elif cur_type[0] in inmask_alg_names and ('crop' in cur_type or 'second' in cur_type):
+                continue  # detector first stage only, nocrop. The second stage is the one of the plain 2stageBBox chain
             elif set(('2stageBBox_frcnn', 'second')).issubset(set(cur_type)):
                 continue  # same grone second stage as 2stageBBox
+            elif self.name == 'ratcity' and cur_type[0].startswith('2stageHT') and 'nocrop' in cur_type and 'first' in cur_type:
+                continue  # ratcity HT first stages are crop only
             else:
                 new_t_types.append(cur_type)
 
         t_types = new_t_types
 
         return t_types
+
+    def get_sleap_params(self):
+        """-conf_params of the SLEAP data types, from the conf_params.json made by script_sleap_trnpack.py conf.
+        They make the APT confs match the ones the SLEAP models were trained with."""
+        param_file = os.path.join(sleap_base_dir, 'conf_params.json')
+        if not os.path.exists(param_file):
+            print(f'{param_file} not found. Run script_sleap_trnpack.py conf --out {sleap_base_dir}. Using no parameters')
+            return {}
+        all_params = pt.json_load(param_file)
+        params = {}
+        for key, cur_params in all_params.items():
+            name, split, alg, stage = key.split('|')
+            if name != self.sleap_name or split != self.sleap_split or alg not in self.alg_names:
+                continue
+            # values as they go on the command line
+            cmd_params = {k: ('\\"{}\\"'.format(v) if isinstance(v, str) else v) for k, v in cur_params.items()}
+            if alg.startswith('2stage'):
+                params[(alg, 'first')] = [cmd_params, {}] if stage == '0' else params.get((alg, 'first'), [{}, {}])
+                if stage == '1':
+                    params[(alg, 'second')] = [{}, cmd_params]
+            else:
+                params[(alg,)] = [cmd_params, {}]
+
+            for (name, alg), extra in sleap_param_overrides.items():
+                if name == self.sleap_name and (alg,) in params:
+                    params[(alg,)][0].update(extra)
+        return params
+
+    def link_sleap_models(self, run_type='dry'):
+        """Links the models, training data and logs of the SLEAP networks into the folders where this class looks
+        for them (cache_dir/sleap_<name>/<net_type>/view_0/<train_name>) so that get_status, get_results etc. work.
+        The SLEAP files stay where they are: models and traindata.json are symlinks, the traindata pickle is a
+        patched copy and the logs are copies. Networks that are not trained yet are skipped.
+        run_type: 'dry' lists what would be linked, 'link' does it."""
+        import shutil
+        import script_sleap_trnpack as sp
+        assert hasattr(self, 'sleap_name'), 'link_sleap_models is for the sleap_* data types'
+        defs = sp.load_sleap_defs()
+        name, split = self.sleap_name, self.sleap_split
+        src_dir = os.path.join(sleap_cache_dir, name)
+        nets = {n[1]: n for n in defs['all_sleap_nets']()}
+        n_linked = 0
+        missing = []
+        for alg in self.alg_names:
+            for stage, net_name in enumerate(sp.algs[alg]):
+                if len(sp.algs[alg]) == 2:
+                    t = (alg, 'nocrop', 'nomask', 'first') if stage == 0 else (alg, 'nocrop', 'second')
+                else:
+                    t = (alg, 'nocrop', 'nomask', 'first')
+                settings = self.get_settings(t)
+                dst_dir = settings['train_cache_dir'].format(0)
+                sleap_train = sp.sleap_target(defs, name, net_name, split)[1]
+                models = [f for f in glob.glob(os.path.join(src_dir, sleap_train + '-[0-9]*'))
+                          if re.fullmatch(re.escape(sleap_train) + r'-\d+', os.path.basename(f))]
+                tfile = os.path.join(src_dir, f'sleap_{name}_{sleap_train}_traindata')
+                if len(models) == 0 or not os.path.exists(tfile):
+                    missing.append((settings['train_name'], sleap_train))
+                    continue
+                n_linked += 1
+                print(f'{sleap_train} -> {dst_dir} ({len(models)} models)')
+                if run_type != 'link':
+                    continue
+                os.makedirs(dst_dir, exist_ok=True)
+                for m in models:
+                    link = os.path.join(dst_dir, 'deepnet-' + os.path.basename(m).split('-')[-1])
+                    if os.path.lexists(link):
+                        os.remove(link)
+                    os.symlink(m, link)
+                # list of the models, which the pytorch networks read to find the latest one
+                ckpt_file = os.path.join(src_dir, sleap_train + '_ckpt')
+                if os.path.exists(ckpt_file):
+                    kept = [os.path.basename(m) for m in pt.json_load(ckpt_file)]
+                else:
+                    kept = sorted((os.path.basename(m) for m in models), key=lambda m: int(m.split('-')[-1]))
+                with open(os.path.join(dst_dir, 'deepnet_ckpt'), 'w') as f:
+                    json.dump(['deepnet-' + m.split('-')[-1] for m in kept], f)
+                # The saved conf points at the SLEAP folder. grone_hrnet models trained in March 2025 saved only
+                # mdn_use_hrnet, which the current code ignores. The head-tail first stage files were replaced.
+                tdata = pt.pickle_load(tfile)
+                conf = tdata[1]
+                conf.cachedir = dst_dir
+                for kk in ['mdn_backbone', 'mmpose_dekr_backbone']:
+                    if kk in nets[net_name][2]:
+                        setattr(conf, kk, nets[net_name][2][kk])
+                for kk in ['trainfilename', 'valfilename']:
+                    if getattr(conf, kk).endswith('_stage1_ht_TF'):
+                        setattr(conf, kk, defs['ht_stage1_file'](name, getattr(conf, kk)))
+                with open(os.path.join(dst_dir, 'traindata'), 'wb') as f:
+                    pickle.dump(tdata, f, protocol=2)
+                link = os.path.join(dst_dir, 'traindata.json')
+                if os.path.lexists(link):
+                    os.remove(link)
+                os.symlink(tfile + '.json', link)
+                # logs of the training job. get_status compares the time of the bsub script with the models
+                job_name = (net_name + name + sleap_train[len(net_name):] if len(sp.algs[alg]) == 1 and
+                            net_name in [n[1] for n in defs['nets']] else
+                            net_name + '_' + name + sleap_train[len(net_name):])
+                dst_base = os.path.join(self.log_dir, self.name + '_' + settings['train_name'])
+                for ext in ['sh', 'bsub.sh', 'err', 'log']:
+                    src = os.path.join(sleap_job_dir, f'{job_name}.{ext}')
+                    if os.path.exists(src):
+                        shutil.copy2(src, f'{dst_base}.{ext}')
+                    elif ext in ['bsub.sh', 'err']:
+                        # keeps get_status and run_train from treating the network as not submitted
+                        open(f'{dst_base}.{ext}', 'a').close()
+                        t0 = min(os.path.getmtime(m) for m in models) - 1
+                        os.utime(f'{dst_base}.{ext}', (t0, t0))
+        if run_type == 'link':
+            # ground truth for get_results: the SLEAP test file
+            gt_dir = os.path.join(cache_dir, 'sleap_' + name, 'multi_mdn_joint_torch', 'view_0', 'gt_db')
+            os.makedirs(gt_dir, exist_ok=True)
+            link = os.path.join(gt_dir, 'train_TF.json')
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(os.path.join(src_dir, 'test_TF.json'), link)
+        print(f'{n_linked} networks linked. Not trained (nothing to link): {len(missing)}')
+        for train_name, sleap_train in missing:
+            print(f'  {train_name} (sleap {sleap_train})')
 
     def run_train(self, t_types=None, redo=False,queue='gpu_h100',run_type='dry'):
         t_types = self.get_types(t_types)
@@ -544,12 +796,12 @@ class ma_expt(object):
             conf_str = ' '.join([f'{k} {v}' for k, v in params.items()])
             err_file = os.path.join(self.trnp_dir,alg,train_name + '.err')
 
-            if self.name in ['ratcity','chimpact']:
-                sing_img = '/groups/branson/home/kabram/bransonlab/singularity/hopper_pycharm.sif'
-            else:
-                sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif'
-                if ('vitpose' in alg) or alg.startswith('dekr'):
-                    sing_img = '/groups/branson/home/kabram/bransonlab/singularity/mmpose_1x.sif'
+            sing_img = '/groups/branson/home/kabram/bransonlab/singularity/hopper_pycharm.sif'
+            # if self.name in ['ratcity','chimpact'] or self.name.startswith('sleap_'):
+            # else:
+            #     sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif'
+            #     if ('vitpose' in alg) or alg.startswith('dekr'):
+            #         sing_img = '/groups/branson/home/kabram/bransonlab/singularity/mmpose_1x.sif'
 
             cmd = f'APT_interface.py {lbl_file} -name {train_name} -json_trn_file {loc_file} -conf_params {conf_str} -cache {cache_dir} {stg_str} -type {net_type} train -use_cache'
             precmd = 'export CUDA_VISIBLE_DEVICES=0'
@@ -617,7 +869,7 @@ class ma_expt(object):
 
                 train_cache_dir = settings['train_cache_dir'].format(v)
                 scriptfile = os.path.join(self.log_dir, self.name+'_'+train_name + '.bsub.sh')
-                submit_time = os.path.getmtime(scriptfile)
+                submit_time = os.path.getmtime(scriptfile) if os.path.exists(scriptfile) else np.nan  # nan: not submitted
                 # latest model, time, train_dist etc
                 if len(files) > 0:
                     latest = files[-1]
@@ -695,7 +947,7 @@ class ma_expt(object):
 
 
         for ndx in range(n_rounds):
-            for alg in alg_names:
+            for alg in self.alg_names:
                 in_loc = os.path.join(self.trnp_dir, alg, loc_file_str_neg)
                 out_loc = os.path.join(self.trnp_dir, alg, loc_file_str_inc.format(ndx))
                 T = pt.json_load(in_loc)
@@ -797,7 +1049,11 @@ class ma_expt(object):
 
         res = {}
         for curt in t_types:
-            settings = self.get_settings(curt)
+            # BBox chains share the detector: frcnn_hrformer uses the frcnn first stage, the other variants use the plain detr one
+            first_alg = {'2stageBBox_frcnn_hrformer': '2stageBBox_frcnn',
+                         '2stageBBox_hrformer': '2stageBBox',
+                         '2stageBBox_grone_hrnet': '2stageBBox'}.get(curt[0], curt[0])
+            settings = self.get_settings((first_alg,) + tuple(curt[1:]))
             net_type = settings['net_type']
             proj_name = settings['proj_name']
             alg = curt[0]
@@ -824,10 +1080,16 @@ class ma_expt(object):
                 conf.db_format = 'coco'
                 models = self.get_model_files(settings, v)
                 if alg.startswith('2stage'):
-                    curt2 = (curt[0],'nocrop','second')
+                    # frcnn chains share the second stage of the matching non-frcnn chain, the inmask detectors the plain one
+                    alg2 = {'2stageBBox_frcnn': '2stageBBox', '2stageBBox_frcnn_hrformer': '2stageBBox_hrformer',
+                            '2stageBBox_inmask': '2stageBBox', '2stageBBox_frcnn_inmask': '2stageBBox'}.get(curt[0], curt[0])
+                    curt2 = (alg2,'nocrop','second')
                     settings2 = self.get_settings(curt2)
                     train_cache_dir2 = settings2['train_cache_dir'].format(v)
-                    tfile2 = rae.get_traindata_file_flexible(train_cache_dir2,run_name,proj_name)
+                    try:
+                        tfile2 = rae.get_traindata_file_flexible(train_cache_dir2,run_name,proj_name)
+                    except AssertionError:
+                        continue  # second stage not trained
                     conf2 = pt.pickle_load(tfile2)[1]
                     conf2.db_format = 'coco'
                     conf2.img_dim = 3
@@ -866,10 +1128,53 @@ class ma_expt(object):
             all_res_views = []
             curt_str = '_'.join(curt)
             cur_res_file = os.path.join(out_dir, f'{self.name}_ma_res_{dstr}_{curt_str}.pkl')
+            if not os.path.exists(cur_res_file):
+                continue  # not run, e.g. a subset of the types
             all_res_views = pt.pickle_load(cur_res_file)
+            if len(all_res_views) == 0:
+                continue  # not trained
             res['res_'+curt_str] = all_res_views
 
-        hdf5storage.savemat(res_file,{'results':res})
+        hdf5storage.savemat(res_file,{'results':res},truncate_existing=True)
+
+    def compute_map(self, res_dstr, t_types=None, sigmas=None):
+        """Computes the COCO keypoint mAP (OKS) of the models whose get_results output exists for res_dstr.
+        sigmas defaults to the paper's sigmas for chimpact (chimpact_oks_sigmas) and to the frontend's coco_oks_sigma
+        for everything else. Returns a dict from type name to the COCO stats and writes them to
+        <out_dir>/<name>_ma_map_<res_dstr>.csv"""
+        import poseConfig
+        if sigmas is None:
+            if self.name == 'chimpact':
+                assert chimpact_oks_sigmas is not None, 'Set chimpact_oks_sigmas (the 16 sigmas of the ChimpACT paper)'
+                sigmas = chimpact_oks_sigmas
+            else:
+                sigmas = poseConfig.config().coco_oks_sigma
+        if t_types is None:
+            t_types = self.get_types((('first',),))
+        else:
+            t_types = self.get_types(t_types)
+
+        res = {}
+        for curt in t_types:
+            curt_str = '_'.join(curt)
+            cur_res_file = os.path.join(out_dir, f'{self.name}_ma_res_{res_dstr}_{curt_str}.pkl')
+            if not os.path.exists(cur_res_file):
+                continue
+            all_res_views = pt.pickle_load(cur_res_file)
+            if len(all_res_views) == 0:
+                continue  # not trained
+            out_dict = all_res_views[0][0]
+            pred_conf = out_dict['all_res'][0].get('conf', None) if 'all_res' in out_dict else None
+            res[curt_str] = coco_keypoint_map(out_dict['labeled_locs'], out_dict['pred_locs'], pred_conf, sigmas)
+
+        stat_names = ['AP', 'AP50', 'AP75', 'AP_medium', 'AP_large', 'AR', 'AR50', 'AR75', 'AR_medium', 'AR_large']
+        with open(os.path.join(out_dir, f'{self.name}_ma_map_{res_dstr}.csv'), 'w') as f:
+            f.write('type,' + ','.join(stat_names) + '\n')
+            for curt_str, stats in res.items():
+                f.write(curt_str + ',' + ','.join(f'{stats[k]:.4f}' for k in stat_names) + '\n')
+        for curt_str, stats in res.items():
+            print(f'{curt_str:50s} AP {stats["AP"]:.3f}  AP50 {stats["AP50"]:.3f}  AP75 {stats["AP75"]:.3f}  AR {stats["AR"]:.3f}')
+        return res
 
     def get_incremental_results(self, t_types=None, only_last=True):
         if t_types is None:
@@ -974,6 +1279,7 @@ class ma_expt(object):
     def show_results1(self, dstr, t_types=None):
 
         X = multiResData.read_and_decode_without_session(self.ex_db,self.n_pts)
+        ex_im_id = self.ex_im_id
         ex_im = X[0][0]
         ex_loc = X[1][0]
 
@@ -1068,6 +1374,19 @@ class ma_expt(object):
         return use
 
 
+    def get_ex_db(self):
+        # Returns the train_TF.json used for an example image/labels in show_results.
+        # Falls back to the newest train_TF.json in the cache whose project dir matches self.name.
+        if self.ex_db is not None:
+            return self.ex_db
+        cands = [f for f in glob.glob(os.path.join(cache_dir, '*', '*', 'view_0', '*', 'train_db.json'))
+                 if self.name.lower() in f[len(cache_dir):].split(os.sep)[1].lower()]
+        if len(cands) == 0:
+            raise RuntimeError(f'ex_db is not set for {self.name} and no train_TF.json was found in {cache_dir}. '
+                               f'Set robj.ex_db to a train_TF.json (created once training/db creation has run).')
+        cands.sort(key=os.path.getmtime)
+        return cands[-1]
+
     def show_results_circular(self, t_types=None,condition=None,f=None):
         res_file_ptn = os.path.join(out_dir,f'{self.name}_ma_res_[0-9]*.mat')
 
@@ -1078,7 +1397,7 @@ class ma_expt(object):
         # X = multiResData.read_and_decode_without_session(self.ex_db,self.n_pts)
         # ex_im = X[0][0]
         # ex_loc = X[1][0]
-        X = pt.json_load(self.ex_db)
+        X = pt.json_load(self.get_ex_db())
         ex_im = cv2.imread(X['images'][0]['file_name'])
         ex_loc = np.array(X['annotations'][0]['keypoints']).reshape([self.n_pts,3])[:, :2]
 
@@ -1106,7 +1425,7 @@ class ma_expt(object):
             # K = res[curt_str]
             # ll = K['labeled_locs']
             # pp = K['pred_locs']
-            if K['results']['res_'+curt_str].ndim == 1:
+            if 'res_'+curt_str not in K['results'] or K['results']['res_'+curt_str].ndim == 1:
                 continue
 
             pp = K[K[K['results']['res_'+curt_str][0,0]][0,0]]['pred_locs'][()].T
@@ -1181,9 +1500,10 @@ class ma_expt(object):
         # ex_im = X[0][0]
         # ex_loc = X[1][0]
 
-        X = pt.json_load(self.ex_db)
-        ex_im = cv2.imread(X['images'][0]['file_name'])
-        ex_loc = np.array(X['annotations'][0]['keypoints']).reshape([self.n_pts,3])[:, :2]
+        X = pt.json_load(self.get_ex_db())
+        im_id = self.ex_im_id
+        ex_im = cv2.imread(X['images'][im_id]['file_name'])
+        ex_loc = np.array(X['annotations'][im_id]['keypoints']).reshape([self.n_pts,3])[:, :2]
 
         if t_types is None:
             t_types = self.get_types((('first',),))
@@ -1219,7 +1539,7 @@ class ma_expt(object):
             # K = res[curt_str]
             # ll = K['labeled_locs']
             # pp = K['pred_locs']
-            if K['results']['res_'+curt_str].ndim == 1:
+            if 'res_'+curt_str not in K['results'] or K['results']['res_'+curt_str].ndim == 1:
                 continue
 
             pp = K[K[K['results']['res_'+curt_str][0,0]][0,0]]['pred_locs'][()].T
@@ -1263,9 +1583,8 @@ class ma_expt(object):
         plt.legend(all_str)
         plt.scatter(ex_loc[:, 0], ex_loc[:, 1], c='r', s=10, marker='+')
 
-        for idx, curt in enumerate(t_types):
-            jj = all_jj[idx]
-            curt_str = all_str[idx]
+        for tndx, curt_str in enumerate(all_str):
+            jj = all_jj[tndx]
             for ix in range(ex_loc.shape[0]):
                 vv = ~np.all(np.isnan(ll[..., 0]), axis=-1)
                 n_ex = np.count_nonzero(~np.isnan(ll[vv][..., ix, 0]))
@@ -1274,12 +1593,12 @@ class ma_expt(object):
                 th = np.arange(n_t) / n_t * np.pi * 2
                 xj = jj[st:n_ex, ix] * np.sin(th)
                 yj = jj[st:n_ex, ix] * np.cos(th)
-                plt.scatter(xj + ex_loc[ix, 0], yj + ex_loc[ix, 1], c=cmap[ix], marker='.', alpha=0.5, s=2)
+                plt.scatter(xj + ex_loc[ix, 0], yj + ex_loc[ix, 1], c=[cmap[tndx]], marker='.', alpha=0.5, s=2)
                 min_jj = min([all_jj[nndx1][st, ix] for nndx1 in range(len(all_jj))])
                 aa = np.maximum(0.5 * min_jj / jj[st:n_ex, ix], 0.05)
                 aa[np.isnan(aa)] = 0
-                for qx, idx in enumerate(range(st, n_ex - 1)):
-                    plt.plot(xj[qx:qx + 2] + ex_loc[ix, 0], yj[qx:qx + 2] + ex_loc[ix, 1], color=cmap[idx], lw=2,alpha=aa[qx + 1])
+                for qx in range(n_ex - 1 - st):
+                    plt.plot(xj[qx:qx + 2] + ex_loc[ix, 0], yj[qx:qx + 2] + ex_loc[ix, 1], color=cmap[tndx], lw=2,alpha=aa[qx + 1])
                 # plt.scatter(xj + ll[None,:,0], yj + ll[None,:, 1], c=cc[nndx], marker='.',alpha=0.3)
                 # plt.plot(xj + ll[None,:,0], yj + ll[None,:,1], color=cc[nndx], lw=1,alpha=0.3)
             # sz = max(ex_loc.max(axis=0) - ex_loc.min(axis=0)) + 100
@@ -1371,7 +1690,7 @@ class ma_expt(object):
 
 
 
-    def track(self, mov_file, trk_file, t_types=None,run_type='dry',queue='gpu_a100',sing_img = '/groups/branson/home/kabram/bransonlab/singularity/ampere_pycharm_vscode.sif',conf_params=None):
+    def track(self, mov_file, trk_file, t_types=None,run_type='dry',queue='gpu_a100',sing_img = '/groups/branson/bransonlab/mayank/singularity/hopper_pycharm.sif',conf_params=None):
         t_types = self.get_types(t_types)
         for t in t_types:
             settings = self.get_settings(t)

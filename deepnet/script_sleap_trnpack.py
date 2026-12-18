@@ -225,8 +225,10 @@ def make_conf_json(defs, name, base_alg):
     conf_json = pt.json_load(f'{template_dir}/{base_alg}/conf_nocrop.json')
     targets = [sleap_target(defs, name, net, 'trnval')[0] for net in stages]
     first = targets[0]
-    image = pt.json_load(f"{defs['bdir']}/{name}/train_TF.json")['images'][0]
-    npts = len(pt.json_load(f"{defs['bdir']}/{name}/train_TF.json")['categories'][0]['keypoints'])
+    coco = pt.json_load(f"{defs['bdir']}/{name}/train_TF.json")
+    image = coco['images'][0]
+    npts = len(coco['categories'][0]['keypoints'])
+    skeleton = coco['categories'][0]['skeleton']
 
     conf_json['ProjName'] = f'sleap_{name}'
     conf_json['ProjectFile'] = ''
@@ -241,6 +243,10 @@ def make_conf_json(defs, name, base_alg):
         tracker['trnNetTypeString'] = net_type
         params = tracker['sPrmAll']['ROOT']
         fill_params(params, target, net_type)
+        # The two stage targets have no skeleton, which leaves the template's. mmpose second stages need edges
+        # between the points of the dataset
+        if len(target.op_affinity_graph) == 0:
+            params['DeepTrack']['OpenPose']['affinity_graph'] = pairs_to_string(skeleton)
         # the second stage crop size. For other stages the frame size is used
         crop_size = targets[-1].imsz[0] if len(stages) == 2 else min(first.imsz)
         params['MultiAnimal']['TargetCrop']['ManualRadius'] = int(crop_size // 2)

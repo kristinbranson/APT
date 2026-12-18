@@ -1227,7 +1227,7 @@ robj.get_status()
 import run_apt_ma_expts as rae_ma
 
 robj = rae_ma.ma_expt('roian')
-robj.get_results(res_dstr='20250327') #'20240418'
+robj.get_results(res_dstr='20261216') #'20240418'
 
 ##
 import run_apt_ma_expts as rae_ma
@@ -1579,7 +1579,18 @@ from importlib import reload
 import run_apt_ma_expts as rae_ma
 reload(rae_ma)
 robj = rae_ma.ma_expt('ratcity')
-robj.run_train(run_type='dry')
+robj.run_train(t_types=(('crop',),),run_type='dry')
+
+run_type = 'dry'
+robj.run_train(t_types=(('nocrop','2stageBBox'),),run_type=run_type)
+robj.run_train(t_types=(('nocrop','2stageBBox_frcnn','first'),),run_type=run_type)
+robj.run_train(t_types=(('crop','2stageHT','first'),),run_type=run_type)
+robj.run_train(t_types=(('crop','2stageHT_hrnet','first'),),run_type=run_type)
+robj.run_train(t_types=(('crop','2stageHT_hrnet_grone_hrnet','first'),),run_type=run_type)
+robj.run_train(t_types=(('nocrop','2stageBBox_hrformer','second'),),run_type=run_type)
+robj.run_train(t_types=(('nocrop','2stageBBox_hrformer','second'),),run_type=run_type)
+robj.run_train(t_types=[('2stageHT', 'second')],run_type=run_type)
+robj.run_train(t_types=[('2stageBBox_frcnn_hrformer','second')],run_type=run_type)
 
 ## view training images
 
@@ -1599,13 +1610,14 @@ robj.get_status()
 import run_apt_ma_expts as rae_ma
 
 robj = rae_ma.ma_expt('ratcity')
-robj.get_results(res_dstr='20250327') #'20240418'
+robj.get_results(res_dstr='20261214')
 
 ##
 import run_apt_ma_expts as rae_ma
 
 robj = rae_ma.ma_expt('ratcity')
 robj.show_results()
+
 
 
 ######################
@@ -1649,13 +1661,88 @@ robj.get_status()
 import run_apt_ma_expts as rae_ma
 
 robj = rae_ma.ma_expt('chimpact')
-robj.get_results(res_dstr='20250327') #'20240418'
+robj.get_results(res_dstr='20261214') #'20240418'
 
 ##
 import run_apt_ma_expts as rae_ma
 
 robj = rae_ma.ma_expt('chimpact')
 robj.show_results()
+
+
+
+######################
+
+## SLEAP datasets
+# Data types are sleap_<name> (trained on train, validated on val) and sleap_<name>_trnval (trained on train+val),
+# for name in mice_of, mice_hc, bees, gerbils, fly13. Results are on the test set for both.
+
+## create the training and test packs from the SLEAP coco files
+# The packs are in /groups/branson/home/kabram/temp/ma_expts/sleap_<name>/
+# Check them against the SLEAP configs and dbs with script_sleap_trnpack.py conf / db. conf writes conf_params.json,
+# which ma_expt needs for the -conf_params of the SLEAP data types:
+# python script_sleap_trnpack.py conf --out /groups/branson/home/kabram/temp/ma_expts
+from importlib import reload
+import run_apt_ma_expts as rae_ma
+reload(rae_ma)
+rae_ma.create_sleap_trnpacks() # names=['bees'] for a subset
+
+## link the models that were trained with SLEAP
+# Do this only for the networks that you are not going to retrain. Training writes through the links
+# and overwrites the SLEAP models.
+# The gt db of the test set is linked too. run_type='link' to link, 'dry' to list.
+from importlib import reload
+import run_apt_ma_expts as rae_ma
+reload(rae_ma)
+for name in rae_ma.sleap_names:
+    for suffix in ['', '_trnval']:
+        rae_ma.ma_expt('sleap_' + name + suffix).link_sleap_models(run_type='dry')
+
+## Run training
+# run_type='dry' only prints the commands. Use run_type='submit' to submit the jobs. Jobs run in the hopper image.
+# t_types=None is all the networks, including the ones that are linked. Pass the types to train.
+# Two stage types need 'first' or 'second' to select a stage.
+from importlib import reload
+import run_apt_ma_expts as rae_ma
+reload(rae_ma)
+run_type = 'dry'
+for name in rae_ma.sleap_names:
+    robj = rae_ma.ma_expt('sleap_' + name)
+    # detectors. The SLEAP ones are mmdet 2 models that hopper (mmdet 3) can't load
+    robj.run_train(t_types=[('2stageBBox', 'first'), ('2stageBBox_frcnn', 'first')], run_type=run_type)
+    # batch size and steps of the datasets that run out of memory are in sleap_param_overrides
+    robj.run_train(t_types=[('grone_hrformer', 'nocrop', 'nomask')], run_type=run_type)
+
+## view training images
+
+import run_apt_ma_expts as rae_ma
+robj = rae_ma.ma_expt('sleap_bees')
+robj.show_samples()
+
+##
+import run_apt_ma_expts as rae_ma
+
+for name in rae_ma.sleap_names:
+    rae_ma.ma_expt('sleap_' + name).get_status()
+
+## Get results on the test set
+# Each call saves the results in /groups/branson/bransonlab/mayank/apt_results, one file per network.
+# t_types=None is all the networks. Networks that are not trained yet give empty results, which are skipped.
+# A saved result file is reused for the same res_dstr, so use a new res_dstr or force=True after training more networks.
+import run_apt_ma_expts as rae_ma
+
+res_dstr = '20261215'
+for name in rae_ma.sleap_names:
+    robj = rae_ma.ma_expt('sleap_' + name)
+    robj.get_results(res_dstr=res_dstr)
+
+##
+import run_apt_ma_expts as rae_ma
+
+robj = rae_ma.ma_expt('sleap_bees')
+robj.show_results()
+
+
 
 ######################
 ######################
@@ -1694,7 +1781,7 @@ robj.get_status()
 import run_apt_ma_expts as rae_ma
 
 robj = rae_ma.ma_expt('alice')
-robj.get_results(res_dstr='20250409') #''20231226''
+robj.get_results(res_dstr='20261218') #''20231226''
 
 ##
 import run_apt_ma_expts as rae_ma
