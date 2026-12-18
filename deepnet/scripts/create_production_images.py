@@ -263,17 +263,28 @@ def smoke_test_apptainer_image(scriptsDirectory, sifPath):
 
 def rewrite_environment_name(environmentText, newName):
   # Return environmentText with the first top-level name: line rewritten, and
-  # the machine-specific prefix: line (if any) dropped.
+  # the machine-specific prefix: entry (if any) dropped.  conda's YAML emitter
+  # wraps the prefix: value onto indented continuation line(s) when the path is
+  # long enough, so those continuation lines must be dropped too, or they're
+  # left as an orphaned, unparseable scalar with no key.
+  lines = environmentText.splitlines()
   outputLines = []
   didRewriteName = False
-  for line in environmentText.splitlines():
+  index = 0
+  while index < len(lines):
+    line = lines[index]
     if not didRewriteName and re.match(r'^name:\s', line):
       outputLines.append('name: %s' % newName)
       didRewriteName = True
+      index += 1
       continue
-    if re.match(r'^prefix:\s', line):
+    if re.match(r'^prefix:(\s|$)', line):
+      index += 1
+      while index < len(lines) and re.match(r'^\s+\S', lines[index]):
+        index += 1
       continue
     outputLines.append(line)
+    index += 1
   if not didRewriteName:
     outputLines.insert(0, 'name: %s' % newName)
   return '\n'.join(outputLines) + '\n'

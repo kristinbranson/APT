@@ -10,6 +10,8 @@ dependencies:
   - mmdet  
   - mmcv>=2.0,<2.2
   - scikit-image
+  - timm
+  - huggingface_hub
   - hdf5storage
   - keras-applications
   - easydict
@@ -19,6 +21,7 @@ dependencies:
   - openvino
   - tf_slim
   - torchvision
+  - einops
   - git
   - model-index
   # Start of pip stuff dependencies
