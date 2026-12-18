@@ -279,7 +279,7 @@ class APTtransform:
 def set_dekr_hrformer_backbone_bang(cfg):
     # Swap DEKR's HRNet-W32 for HRFormer-Base, set up as in Grone's hrformer backbone
     # (my_hrformer_backbone in Pose_multi_mdn_joint_torch.py) and initialized from the same
-    # COCO-keypoint-trained checkpoint. DEKR's neck concatenates all four branches, so the
+    # COCO-keypoint-trained 384x288 checkpoint. DEKR's neck concatenates all four branches, so the
     # last stage keeps its multi-scale output and the head takes the sum of branch widths.
     num_channels = (78, 156, 312, 624)
     extra = dict(
@@ -298,7 +298,7 @@ def set_dekr_hrformer_backbone_bang(cfg):
         type='HRFormer', in_channels=3, extra=extra,
         init_cfg=dict(type='Pretrained', prefix='backbone.',
                       checkpoint='https://download.openmmlab.com/mmpose/top_down/hrformer/'
-                                 'hrformer_base_coco_256x192-6f5f1169_20220316.pth')))
+                                 'hrformer_base_coco_384x288-ecf0758d_20220316.pth')))
     cfg.model.head.in_channels = sum(num_channels)
 
 
