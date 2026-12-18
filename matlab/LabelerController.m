@@ -7319,13 +7319,19 @@ classdef LabelerController < handle
       lObj = obj.labeler_;
       silent = myparse(varargin,'silent',false) || lObj.isInBatchMode;
       dotrain = true;
-      isMA = lObj.maIsMA;
       [imsz,downsample,batchsize] = lObj.trackGetTrainImageSize();
       imsz = max(1,round(imsz./downsample));
       nettype = lObj.trackGetNetType();
+      sPrm = lObj.trackGetTrainingParams();
       mem_need = 0;
       for stage = 1:numel(downsample),
-        mem_need_curr = get_network_size(nettype{stage},imsz(:,stage),batchsize(stage),isMA);
+        if lObj.trackerIsTwoStage && stage == 1,
+          stageName = 'detect';
+        else
+          stageName = 'pose';
+        end
+        backbone = get_network_backbone(sPrm, nettype{stage}, stageName);
+        mem_need_curr = get_network_size(nettype{stage},imsz(:,stage),batchsize(stage),backbone);
         if ~isempty(mem_need_curr),
           mem_need = max(mem_need_curr,mem_need);
         end

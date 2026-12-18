@@ -1,104 +1,91 @@
-function nsz = get_network_size(net_type,im_sz,batch_size,is_ma)
-% Estimates GPU memory requirement.
-%  net_type is the network type. Eg: 'mdn', 'deeplabcut' etc.
-% imsz is the image size in pixels. eg [1024,1024].
-% batch_size is the batch size. eg. 8
-% return the memory size in MB.
+function nsz = get_network_size(netType, imsz, batchSize, backbone)
+% Estimate the GPU memory required for training.
+%  netType is the network type, e.g. 'mdn_joint_fpn', 'deeplabcut'.
+%  imsz is the network input size in pixels, 2 x sizeCount, e.g. [1024 ; 1024].
+%  batchSize is the batch size, or a vector of them.
+%  backbone is the backbone of the network, e.g. 'hrnet', for the networks
+%  that have a choice of backbone (see get_network_backbone()).  Optional,
+%  defaults to the default backbone of netType.
+% Returns the memory size in MB, sizeCount x numel(batchSize), or -1 if there
+% is no data for the network.  The measurements are made by
+% deepnet/profile_network_size_kb.py.
 
-if is_ma
-dat_file = fullfile(APT.Root,'deepnet','data','network_size_ma.mat');
-else
-dat_file = fullfile(APT.Root,'deepnet','data','network_size.mat');
-end
-nsz = -1;
-try
-  A = load(dat_file);
-catch ME
-  msg = sprintf('Could not load network size data file. Cannot estimate network size.\n%',...
-    ME.message);
-  warning(msg);
-  return;
+netType = char(netType) ;
+defaultBackbone = get_network_backbone([], netType) ;
+if ~exist('backbone', 'var') || isempty(backbone)
+  backbone = defaultBackbone ;
 end
 
-% if strcmp(net_type,'leap')
-%   nsz = 2000;
-%   return;
-% end
+pixelCount = imsz(1,:) .* imsz(2,:) ;
 
-if ~any(strcmp(net_type,fieldnames(A.mem_use)))
-  warningNoTrace('No data on GPU memory requirements for network type %s\n',net_type);
+[measuredBatchSize, measuredPixelCount, measuredByteCount] = loadProfiledMemory(netType, backbone) ;
+if isempty(measuredByteCount) && strcmp(backbone, defaultBackbone)
+  % Older measurements, which were only made with the default backbones
+  [measuredBatchSize, measuredPixelCount, measuredByteCount] = loadLegacyMemory(netType) ;
+end
+
+if isempty(measuredByteCount)
+  warningNoTrace('No data on GPU memory requirements for network type %s %s\n', netType, backbone) ;
+  nsz = -1 ;
   return
 end
 
-net_dat = double(A.mem_use.(net_type)(:,:,1));
-valid_dat = A.mem_use.(net_type)(:,:,2)>0.5;
-bszs = double(A.batch_size);
-i_sz1 = double(A.im_sz);
-i_sz = (i_sz1./A.scales).^2;
+% Add zero memory at zero batch size and at zero image size, to keep the
+% extrapolation from going negative
+batchSizes = unique(measuredBatchSize) ;
+pixelCounts = unique(measuredPixelCount) ;
+zeroBatchSize = [0 ; zeros(size(pixelCounts)) ; batchSizes] ;
+zeroPixelCount = [0 ; pixelCounts ; zeros(size(batchSizes))] ;
+interpolant = ...
+  scatteredInterpolant([zeroBatchSize ; measuredBatchSize], ...
+                       [zeroPixelCount ; measuredPixelCount], ...
+                       [zeros(size(zeroBatchSize)) ; measuredByteCount], ...
+                       'linear', 'linear') ;
+[pixelCountGrid, batchSizeGrid] = ndgrid(pixelCount, batchSize) ;
+byteCount = interpolant(batchSizeGrid(:), pixelCountGrid(:)) ;
+nsz = reshape(byteCount, size(pixelCountGrid)) / 1024 / 1024 ;
 
-%% This isn't that useful.
-% [bb,ss] = meshgrid(bszs,i_sz);
-% F = scatteredInterpolant(bb(valid_dat),...
-%       ss(valid_dat),...
-%       net_dat(valid_dat));
-% 
-% nsz = F(batch_size,im_sz(1)*im_sz(2));
-% nsz = round(nsz/1024/1024/1024*10)/10;
+end  % function
 
 
-% %% Find bilinear coefficients by using differences
-% 
-% % First take difference along batch-size then along image size
-% d_b = diff(bszs);
-% d_s = diff(i_sz);
-% [bb,ss] = meshgrid(bszs,i_sz);
-% valid_d_b = valid_dat(:,1:end-1)&valid_dat(:,2:end);
-% valid_d_s = valid_dat(1:end-1,:)&valid_dat(2:end,:);
-% 
-% dat_d_b = diff(net_dat,1,2);
-% dat_d_1 = dat_d_b./d_b;
-% 
-% dat_d_s = diff(dat_d_1,1,1);
-% dat_d_2 = dat_d_s./d_s';
-% valid_d_2 = valid_d_b(1:end-1,:)&valid_d_b(2:end,:);
-% bi_coeff = mean(dat_d_2(valid_d_2));
-% 
-% % now that we have the bilinear coeff, find the individual coeff.
-% dat1 = net_dat-bi_coeff.*bb.*ss;
-% 
-% dat1_d_b = diff(dat1,1,2)./d_b;
-% b_coeff = mean(dat1_d_b(valid_d_b));
-% 
-% dat1_d_s = diff(dat1,1,1)./d_s';
-% s_coeff = mean(dat1_d_s(valid_d_s));
-% 
-% % now the constant
-% dat2 = dat1-bb*b_coeff-ss*s_coeff;
-% const = mean(dat2(valid_dat));
-% 
-% re_dat = bi_coeff.*bb.*ss + s_coeff*ss + b_coeff*bb + const;
-% 
-% %%
-% nsz = const + s_coeff.*im_sz(1,:).*im_sz(2,:) + b_coeff.*batch_size + ...
-%   bi_coeff.*im_sz(1,:).*im_sz(2,:).*batch_size;
-% nsz = nsz/1024/1024;
+function [batchSize, pixelCount, byteCount] = loadProfiledMemory(netType, backbone)
+% Load the measurements of netType with backbone from network_memory.csv.
+% All outputs are empty if there are none.
+batchSize = [] ;
+pixelCount = [] ;
+byteCount = [] ;
+fileName = fullfile(APT.Root, 'deepnet', 'data', 'network_memory.csv') ;
+if ~exist(fileName, 'file')
+  return
+end
+data = readtable(fileName, 'Delimiter', ',', 'TextType', 'char', 'Format', '%s%s%f%f%f') ;
+isMatch = strcmp(data.network, netType) & strcmp(data.backbone, backbone) & ~isnan(data.peak_bytes) ;
+batchSize = data.batch_size(isMatch) ;
+pixelCount = data.image_size(isMatch) .^ 2 ;
+byteCount = data.peak_bytes(isMatch) ;
+end  % function
 
-%%
 
-% add 0 as a memory point to keep things from going negative...
-net_dat_valid = net_dat;
-net_dat_valid(~valid_dat) = nan;
-net_dat_valid = [zeros(size(net_dat_valid,1),1),net_dat_valid];
-net_dat_valid = [zeros(1,size(net_dat_valid,2));net_dat_valid];
-
-% use scatteredInterpolant to avoid missing data and not have to do math
-% ourselves
-[bsz_grid,isz_grid] = ndgrid([0,bszs],[0,i_sz]);
-bsz_grid = bsz_grid(~isnan(net_dat_valid));
-isz_grid = isz_grid(~isnan(net_dat_valid));
-net_dat_valid = net_dat_valid(~isnan(net_dat_valid));
-F = scatteredInterpolant(bsz_grid,isz_grid,net_dat_valid,'linear','linear');
-[isz_test,bsz_test] = ndgrid(im_sz(1,:).*im_sz(2,:),batch_size);
-nsz = F(isz_test(:),bsz_test(:));
-nsz = reshape(nsz,[size(im_sz,2),numel(batch_size)]);
-nsz = nsz/1024/1024;
+function [batchSize, pixelCount, byteCount] = loadLegacyMemory(netType)
+% Load the measurements of netType from the network_size*.mat files.  All
+% outputs are empty if there are none.
+batchSize = [] ;
+pixelCount = [] ;
+byteCount = [] ;
+leafNames = {'network_size.mat', 'network_size_ma.mat'} ;
+for i = 1:numel(leafNames)
+  data = load(fullfile(APT.Root, 'deepnet', 'data', leafNames{i})) ;
+  if ~isfield(data.mem_use, netType)
+    continue
+  end
+  measured = data.mem_use.(netType) ;  % scale x batch size x {byte count, success}
+  isValid = measured(:,:,2) > 0.5 ;
+  sidePixelCount = double(data.im_sz) ./ data.scales ;
+  [batchSizeGrid, pixelCountGrid] = meshgrid(double(data.batch_size), sidePixelCount.^2) ;
+  byteCountGrid = double(measured(:,:,1)) ;
+  batchSize = batchSizeGrid(isValid) ;
+  pixelCount = pixelCountGrid(isValid) ;
+  byteCount = byteCountGrid(isValid) ;
+  return
+end
+end  % function

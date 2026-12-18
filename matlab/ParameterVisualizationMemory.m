@@ -9,6 +9,7 @@ classdef ParameterVisualizationMemory < ParameterVisualization
     propPrefix = '';
     imsz = [];
     nettype = '';
+    backbone = '';
     batchsize = nan;
     downsample = nan;
     hMem = [];
@@ -35,6 +36,12 @@ classdef ParameterVisualizationMemory < ParameterVisualization
 
       obj.nettype = obj.lObj.trackGetNetType('stages',obj.stage);
       obj.nettype = obj.nettype{1};
+      if obj.is2stage && obj.is_ma_net
+        stageName = 'detect';
+      else
+        stageName = 'pose';
+      end
+      obj.backbone = get_network_backbone(obj.prm.structize(), obj.nettype, stageName);
       
     end
 
@@ -45,7 +52,7 @@ classdef ParameterVisualizationMemory < ParameterVisualization
         xs = logspace(log10(0.25),log10(max(obj.downsample,obj.maxDownsample)),obj.nDownsamples);
         imsz1 = max(1,round(obj.imsz(:)./[xs,xcurr]));
         fprintf('Computing network memory use for batchsize %d, imszs = %s\n',obj.batchsize,mat2str(imsz1));
-        memuses = get_network_size(obj.nettype,imsz1,obj.batchsize,obj.is_ma_net);
+        memuses = get_network_size(obj.nettype,imsz1,obj.batchsize,obj.backbone);
         fprintf('-> memuses = %s\n',mat2str(memuses));
         memusecurr = memuses(end);
         memuses = memuses(1:end-1);
@@ -54,7 +61,7 @@ classdef ParameterVisualizationMemory < ParameterVisualization
         xcurr = obj.batchsize;
         xs = 1:max(obj.batchsize,obj.maxBatchSize);
         imsz1 = max(1,round(obj.imsz(:)/obj.downsample));
-        memuses = get_network_size(obj.nettype,imsz1,[xs,xcurr],obj.is_ma_net);
+        memuses = get_network_size(obj.nettype,imsz1,[xs,xcurr],obj.backbone);
         memusecurr = memuses(end);
         memuses = memuses(1:end-1);
       else

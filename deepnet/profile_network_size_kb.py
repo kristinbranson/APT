@@ -1,592 +1,347 @@
-# ---
-# jupyter:
-#   jupytext:
-#     cell_metadata_filter: -all
-#     custom_cell_magics: kql
-#     text_representation:
-#       extension: .py
-#       format_name: percent
-#       format_version: '1.3'
-#       jupytext_version: 1.11.2
-#   kernelspec:
-#     display_name: APT
-#     language: python
-#     name: python3
-# ---
+"""Measure how much GPU memory each APT network uses for training.
 
-# %%
-import APT_interface as apt
-import os
-import numpy as np
-import torch
-import json
-import sys
-import gc
-import tensorflow as tf
-from contextlib import redirect_stdout, redirect_stderr
-from datetime import datetime
+For every network (and backbone) offered by the front end, and for a grid of batch sizes and
+(square) network input sizes, a dummy training set is created and a few training iterations
+are run with APT_interface in a separate process. The peak GPU memory of that process is
+recorded. The results are used by matlab/get_network_size.m to estimate the memory needed
+for training.
+
+Usage (on a machine with an otherwise idle GPU):
+  python profile_network_size_kb.py list
+      lists the network variants and their indices
+  python profile_network_size_kb.py profile [--networks mdn_joint_fpn:hrnet,multi_dekr] [--batchsizes 1,2,4,8]
+                                            [--imsizes 256,512,1024] [--restart]
+      profiles the networks, writing one csv per network variant into --outdir
+  python profile_network_size_kb.py collect
+      merges the csvs in --outdir into data/network_memory.csv, which the front end reads
+
+The base config (--base_conf) is the conf_nocrop.json of any two-stage head-tail trn pack. Its
+first stage parameters are used for the multi-animal networks and its second stage parameters
+for the single animal networks.
+"""
+
 import argparse
-import bsub
+import collections
 import copy
+import csv
+import glob
+import json
+import math
+import os
+import re
+import shutil
 import subprocess
-import nvidia_smi
-import multiprocessing as mp
+import sys
+import tempfile
 import time
-import threading
 
-# auto reload modules
-# %load_ext autoreload
-# %autoreload 2
+this_dir = os.path.dirname(os.path.abspath(__file__))
+nets_yaml_file = os.path.join(this_dir, '..', 'matlab', 'trackers', 'dt', 'nets.yaml')
+default_base_conf = '/groups/branson/home/kabram/temp/ma_expts/alice/trn_packdir_07122023/2stageHT/conf_nocrop.json'
+default_out_dir = os.path.join(this_dir, 'network_memory_profile')
+default_collect_file = os.path.join(this_dir, 'data', 'network_memory.csv')
+default_batch_sizes = [1, 2, 4, 8, 16]
+default_im_sizes = [128, 256, 512, 1024, 2048]
+n_keypoints = 10
+n_iterations = 20
+result_prefix = 'PROFILE_RESULT:'
 
-assert torch.cuda.is_available(), "CUDA is not available. Please run on a machine with a GPU."
-device_id = torch.cuda.current_device()
-nvidia_smi.nvmlInit()
+# backbone is '' for the networks whose backbone cannot be chosen
+Network = collections.namedtuple('Network', ['net_type', 'backbone', 'is_multi', 'params'])
 
-# %%
-# parameters
-cfglistfile = 'cfgs/cfgfilelist.csv'
-stagenames = ['first','second']
-locfilestr = 'loc.json'
-base_cfg_dir = 'cfgs'
-cachedir = base_cfg_dir
-gpu_queue = 'gpu_a100'
-ncores = 4
-condaenv = 'APT'
-NKPTS = 10
-NITERS = 10
-CRASHPROOF = True
-NVIDIASMI = True
+grone_backbones = ['resnet50', 'hrnet', 'vit', 'convnext', 'swin', 'hrformer', 'davit']
+dekr_backbones = ['hrnet', 'hrformer']
 
-# %%
-# read names of config files for all tracker types
-cfgfiles = []
-with open(cfglistfile,'r') as f:
-    header = f.readline()
-    # split by commas
-    headers = header.strip().split(',')
-    while True:
-        line = f.readline()
-        if not line:
-            break
-        parts = line.strip().split(',')
-        if len(parts) == 0:
+# Networks in nets.yaml that cannot be profiled
+skipped_networks = {'dpk': 'training is not implemented in APT_interface (dpk not implemented)',
+                    'mdn': 'deprecated, hidden by the front end'}
+
+
+def make_network_list():
+    """All the network variants to profile."""
+    nets = []
+    for backbone in grone_backbones:
+        nets.append(Network('mdn_joint_fpn', backbone, False, {'mdn_backbone': backbone}))
+    for backbone in grone_backbones:
+        params = {'mdn_backbone': backbone}
+        if backbone == 'vit':
+            # training fails in the loss function with the loss mask on
+            params['multi_loss_mask'] = False
+        nets.append(Network('multi_mdn_joint_torch', backbone, True, params))
+    for backbone in dekr_backbones:
+        nets.append(Network('multi_dekr', backbone, True, {'mmpose_net': 'dekr', 'mmpose_dekr_backbone': backbone}))
+    nets += [
+        Network('multi_cid', '', True, {'mmpose_net': 'cid', 'multi_loss_mask': False}),
+        Network('multi_openpose', '', True, {}),
+        Network('detect_mmdetect', '', True, {'mmdetect_net': 'detr'}),
+        Network('detect_frcnn', '', True, {'mmdetect_net': 'frcnn'}),
+        Network('detect_rtmdet', '', True, {'mmdetect_net': 'rtmdet'}),
+        Network('mmpose', '', False, {'mmpose_net': 'mspn'}),
+        Network('hrformer', '', False, {'mmpose_net': 'hrformer'}),
+        Network('hrnet', '', False, {'mmpose_net': 'hrnet'}),
+        Network('vitpose', '', False, {'mmpose_net': 'vitpose'}),
+        Network('deeplabcut', '', False, {'dlc_override_dlsteps': True}),
+        Network('openpose', '', False, {}),
+        Network('unet', '', False, {}),
+    ]
+    return nets
+
+
+networks = make_network_list()
+
+
+def front_end_network_types():
+    """Names of the networks defined in the front end's nets.yaml."""
+    with open(nets_yaml_file) as f:
+        return re.findall(r'^(\w+):\s*$', f.read(), flags=re.MULTILINE)
+
+
+def check_network_list():
+    """Error out if the front end and this script disagree on the set of networks."""
+    front_end = set(front_end_network_types())
+    listed = {n.net_type for n in networks} | set(skipped_networks)
+    assert front_end == listed, (f'Network list is out of date. In nets.yaml but not here: {front_end - listed}. '
+                                 f'Here but not in nets.yaml: {listed - front_end}')
+
+
+def network_id(net):
+    """Identifier of a network variant, eg 'mdn_joint_fpn:hrnet' or 'unet'."""
+    return f'{net.net_type}:{net.backbone}' if net.backbone else net.net_type
+
+
+def select_networks(selection):
+    """Network variants matching a comma separated list of ids or net types. All if None."""
+    if selection is None:
+        return networks
+    selected = []
+    for name in selection.split(','):
+        matches = [n for n in networks if name in (n.net_type, network_id(n))]
+        assert matches, f'Unknown network {name}'
+        selected += matches
+    return selected
+
+
+def add_default_params(dt_params, net_type):
+    """Fill in the network specific parameters missing from the base config with the front end defaults."""
+    params_file = os.path.join(os.path.dirname(nets_yaml_file), f'params_deeptrack_{net_type}.json')
+    if not os.path.exists(params_file):
+        return
+    with open(params_file) as f:
+        sections = json.load(f)
+    for section_name, section in sections.items():
+        if not isinstance(section, dict):
             continue
-        assert len(parts) == len(headers), "Number of parts does not match number of headers"
-        info = {headers[i]: parts[i] for i in range(len(parts))}
-        cfgfiles.append(info)
+        target = dt_params['DeepTrack'].setdefault(section_name, {})
+        for name, param in section.items():
+            if isinstance(param, dict) and 'DefaultValue' in param:
+                target.setdefault(name, param['DefaultValue'])
 
-# %%
 
-def reset_memory_stats(device_id=0):
-    """Reset GPU memory stats with proper error handling"""
-    gc.collect()
+def make_dummy_trn_pack(pack_dir, base_conf, net, im_sz, n_images):
+    """Create a trn pack (conf json, loc json and images) with random images and labels."""
+    import numpy as np
+    import cv2
+
+    stage_idx = 0 if net.is_multi else 1
+    tracker_data = copy.deepcopy(base_conf['TrackerData'][stage_idx])
+    tracker_data['trnNetTypeString'] = net.net_type
+    add_default_params(tracker_data['sPrmAll']['ROOT'], net.net_type)
+    conf = {k: v for k, v in base_conf.items() if k not in ('TrackerData', 'MovieCropRois')}
+    conf['ProjName'] = 'memory_profile'
+    conf['Config'] = dict(base_conf['Config'], MultiAnimal=int(net.is_multi), NumViews=1,
+                          NumLabelPoints=n_keypoints, NumChans=3, HasTrx=False, HasCrops=False)
+    conf['MovieInfo'] = {'NumRows': im_sz, 'NumCols': im_sz}
+    conf['MovieCropRois'] = []
+    conf['TrackerData'] = tracker_data
+
+    os.makedirs(os.path.join(pack_dir, 'im'), exist_ok=True)
+    rng = np.random.default_rng(0)
+    loc_data = []
+    for ndx in range(n_images):
+        im_name = f'im/{ndx:05d}.png'
+        cv2.imwrite(os.path.join(pack_dir, im_name), rng.integers(0, 256, (im_sz, im_sz, 3), dtype=np.uint8))
+        # 1-based, [x for all points, y for all points]
+        locs = rng.uniform(0.25 * im_sz, 0.75 * im_sz, (2, n_keypoints)) + 1
+        (x0, y0), (x1, y1) = locs.min(axis=1), locs.max(axis=1)
+        loc_data.append({'img': [im_name], 'imov': 1, 'frm': ndx + 1, 'itgt': 1, 'ntgt': 1, 'split': 1,
+                         'roi': [x0, x0, x1, x1, y0, y1, y1, y0], 'extra_roi': [],
+                         'pabs': locs.flatten().tolist(), 'occ': [0] * n_keypoints})
+
+    conf_file = os.path.join(pack_dir, 'conf.json')
+    loc_file = os.path.join(pack_dir, 'loc.json')
+    with open(conf_file, 'w') as f:
+        json.dump(conf, f)
+    with open(loc_file, 'w') as f:
+        json.dump({'movies': ['dummy.avi'], 'splitnames': ['trn'], 'locdata': loc_data}, f)
+    return conf_file, loc_file
+
+
+def train_once(net, batch_size, im_sz, base_conf_file):
+    """Run a short training in this process and print its peak memory use."""
+    work_dir = tempfile.mkdtemp(prefix='apt_memory_profile_')
     try:
-        # First try to clear cache
-        torch.cuda.empty_cache()
-        
-        # Then synchronize
-        torch.cuda.synchronize()
-        
-        # Reset peak memory stats
-        torch.cuda.reset_peak_memory_stats()
-        torch.cuda.reset_accumulated_memory_stats()
-        
-    except RuntimeError as e:
-        if "CUDA" in str(e):
-            print(f"CUDA error during reset: {e}")
-            print("GPU may be in error state. Attempting recovery...")
-            
-            # Try to recover
-            try:
-                torch.cuda.empty_cache()
-                gc.collect()
-                
-                # Try to reinitialize CUDA
-                if torch.cuda.is_available():
-                    device = torch.cuda.current_device()
-                    torch.cuda.set_device(device)
-                    torch.cuda.synchronize()
-                    print("Recovery successful")
-                    return True
-            except:
-                print("Recovery failed - GPU needs manual reset")
-                return False
-        raise
+        with open(base_conf_file) as f:
+            base_conf = json.load(f)
+        conf_file, loc_file = make_dummy_trn_pack(work_dir, base_conf, net, im_sz, max(8, 2 * batch_size))
 
-    tf.keras.backend.clear_session()  # Clear TF memory
-    tf.config.experimental.reset_memory_stats(f'GPU:{device_id}')
+        # imports are here so that the parent process does not use the GPU
+        import APT_interface as apt
+        import torch
+        import tensorflow as tf
 
-def get_memory_usage(device_id=0):
-    torch_peak_memory = torch.cuda.max_memory_allocated()
-    torch_peak_reserved = torch.cuda.max_memory_reserved()
-    tf_memory_info = tf.config.experimental.get_memory_info(f'GPU:{device_id}')
-    return max(torch_peak_memory, tf_memory_info['peak']), torch_peak_reserved
+        params = dict(net.params)
+        params.update({'batch_size': batch_size, 'rescale': 1, 'dl_steps': n_iterations,
+                       'display_step': n_iterations, 'save_step': n_iterations})
+        # the skeleton and flip pairs in the base config are for its own keypoints
+        params.update({'flipLandmarkMatches': {}, 'op_affinity_graph': [[i, i + 1] for i in range(n_keypoints - 1)]})
+        if net.is_multi:
+            params['multi_crop_ims'] = False
+        conf_params = [s for k, v in params.items() for s in (k, repr(v))]
+        apt.main([conf_file, '-name', 'memory_profile', '-json_trn_file', loc_file, '-conf_params', *conf_params,
+                  '-type', net.net_type, '-cache', os.path.join(work_dir, 'cache'), '-no_except',
+                  'train', '-use_cache'])
 
-# %%
-def create_dummy_training_data(conf,imsz,n,ncolors=3):
-    
-    train_filename = os.path.join(conf.cachedir, conf.trainfilename)
-    os.makedirs(os.path.join(conf.cachedir, 'train'), exist_ok=True)
-    
-    nkpts = conf.n_classes
-    
-    skeleton = [[i, i + 1] for i in range(conf.n_classes - 1)]
-    names = ['pt_{}'.format(i) for i in range(conf.n_classes)]
-    categories = [{'id': 1, 'skeleton': skeleton, 'keypoints': names, 'super_category': 'fly', 'name': 'fly'}, {'id': 2, 'super_category': 'neg_box', 'name': 'neg_box'}]
-    train_ann = {'images': [], 'info': [], 'annotations': [], 'categories': categories}
-    
-    train_ann = {'images': [], 'info': [], 'annotations': [], 'categories': categories}
-    train_info = {'ndx': 0, 'ann_ndx': 0, 'imdir': os.path.join(conf.cachedir, 'train')}
-
-    outfn = lambda data: apt.convert_to_coco(train_info, train_ann, data, conf)
-    
-    for i in range(n):
-        cur_frame = np.random.randint(0,256,imsz+(ncolors,),dtype=np.uint8)
-        cur_locs = np.zeros((1,nkpts,2))
-        cur_occ = np.zeros((1,nkpts))
-        for j in range(2):
-            cur_locs[...,j] = np.random.uniform(0,imsz[j]-1,(nkpts,))
-        info = [0,i,0] # this last 0 is weird
-        minx = np.min(cur_locs[0,:,0])
-        miny = np.min(cur_locs[0,:,1])
-        maxx = np.max(cur_locs[0,:,0])
-        maxy = np.max(cur_locs[0,:,1])
-        cur_roi = np.array([[[minx,miny],[maxx,miny],[maxx,maxy],[minx,maxy]]])
-        extra_roi = None
-        data_out = [{'im': cur_frame, 'locs': cur_locs, 'info': info, 'occ': cur_occ, 'roi': cur_roi, 'extra_roi': extra_roi, 'max_n': conf.max_n_animals}]
-        for curd in data_out:
-            outfn(curd)
-        
-    with open(train_filename + '.json', 'w') as f:
-        json.dump(train_ann, f)
-
-
-def find_csv_files(conf, nettype_code, savedir=None, mintimestamp=None):
-    if savedir is None:
-        savedir = conf.cachedir
-    csvfiles = [f for f in os.listdir(savedir) if f.startswith(f'network_memory_profile_{nettype_code}_') and f.endswith('.csv')]
-    timestamps = [f[len(f'network_memory_profile_{nettype_code}_'):-len('.csv')] for f in csvfiles]
-    csvfiles = [os.path.join(conf.cachedir,f) for f in csvfiles]
-    if mintimestamp is not None:
-        csvfiles = [csvfiles[i] for i in range(len(timestamps)) if timestamps[i] >= mintimestamp]
-        timestamps = [timestamps[i] for i in range(len(timestamps)) if timestamps[i] >= mintimestamp]
-    order = np.argsort(timestamps)
-    csvfiles = [csvfiles[i] for i in order]
-    timestamps = [timestamps[i] for i in order]
-    return csvfiles, timestamps
-
-def load_csv_file(csvfile):
-    memory_allocated = {}
-    memory_reserved = {}
-    with open(csvfile,'r') as f:
-        header = f.readline()
-        flds = header.strip().split(',')
+        # nan if the framework did not use the GPU
+        peak = torch.cuda.max_memory_reserved()
         try:
-            bszi = flds.index('batch_size')
-            imszi = flds.index('image_size')
-            allocatedi = flds.index('peak_allocated_bytes')
-            reservedi = flds.index('peak_reserved_bytes')
-        except ValueError as e:
-            print(f'Error parsing header in file {csvfile}: {e}')
-            return memory_allocated, memory_reserved
-        for line in f:
-            parts = line.strip().split(',')
-            assert len(parts) == len(flds), f"Error parsing line: {line} in file {csvfile}"
-            bsz = int(parts[bszi])
-            imsz = int(parts[imszi])
-            memory_allocated[(bsz,imsz)] = float(parts[allocatedi])
-            memory_reserved[(bsz,imsz)] = float(parts[reservedi])
-    return memory_allocated, memory_reserved
-
-def load_csv_files(csvfiles):
-    memory_allocated = {}
-    memory_reserved = {}
-    allnan = True
-    for csvfile in csvfiles:
-        memory_allocated_curr, memory_reserved_curr = load_csv_file(csvfile)
-
-        # copy to main dict
-        nlines = 0
-        ndatapoints = 0
-        for (bsz,imsz) in memory_allocated_curr.keys():
-            alloc = memory_allocated_curr[(bsz,imsz)]
-            reserv = memory_reserved_curr[(bsz,imsz)]
-            # add to dict if non-nan or nor already present
-            if not np.isnan(alloc) or (bsz,imsz) not in memory_allocated:
-                memory_allocated[(bsz,imsz)] = alloc
-            if not np.isnan(reserv) or (bsz,imsz) not in memory_reserved:
-                memory_reserved[(bsz,imsz)] = reserv 
-            if not np.isnan(alloc):
-                allnan = False
-                ndatapoints += 1
-            nlines += 1
-        print(f'  Read {ndatapoints} non-nan results, {nlines} lines from file {csvfile}')
-    
-    return memory_allocated, memory_reserved, allnan
-
-# %%
-
-def profile_memory_usage_single(conf, args, net_type, batchsize_curr, imsize_curr):
-
-    restore = None
-    model_file = None    
-    
-    # copy conf
-    conf = copy.deepcopy(conf)
-
-    conf.imsz = (imsize_curr, imsize_curr)
-    conf.batch_size = batchsize_curr
-    conf.multi_frame_sz = (imsize_curr, imsize_curr)
-    parentdir = os.path.dirname(conf.cachedir)
-    conf.cachedir = os.path.join(parentdir, f'cache_bs{batchsize_curr}_im{imsize_curr}')
-    os.makedirs(conf.cachedir, exist_ok=True)
-    
-    # Reset GPU memory stats and track high watermark
-    reset_memory_stats()
-
-    # train for a small number of iterations
-    # Completely suppress all output
-    create_dummy_training_data(conf, (imsize_curr,imsize_curr), batchsize_curr*NITERS)
-    
-    try:
-        with open(os.devnull, 'w') as devnull:
-            with redirect_stdout(devnull):
-                apt.train_other_core(net_type, conf, args, restore, model_file)
-    except torch.cuda.OutOfMemoryError:
-        print(f"!!!OOM for batch size {batchsize_curr}, image size {imsize_curr}")
-        peak_memory = np.nan
-        peak_reserved = np.nan
-    except Exception as e:
-        print(f"!!!Failed for batch size {batchsize_curr}, image size {imsize_curr}: {e}")
-        peak_memory = np.nan
-        peak_reserved = np.nan
-    else:
-        peak_memory,peak_reserved = get_memory_usage()
-    
-    return peak_memory, peak_reserved
-
-def run_subprocess(cmd, conn, timeout):
-    """Run subprocess and send result through pipe"""
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        conn.send({
-            'result': result,
-            'success': True
-        })
-    except subprocess.TimeoutExpired as e:
-        conn.send({
-            'result': result,
-            'error': 'timeout',
-            'exception': str(e),
-            'success': False
-        })
-    except Exception as e:
-        conn.send({
-            'result': result,
-            'error': 'exception',
-            'exception': str(e),
-            'success': False
-        })
+            peak = max(peak, tf.config.experimental.get_memory_info('GPU:0')['peak'])
+        except (ValueError, RuntimeError):
+            pass
+        print(f'{result_prefix}{peak}', flush=True)
     finally:
-        conn.close()
-        
-def run_and_profile_memory(cmd,device=0,timeout=300):
+        shutil.rmtree(work_dir, ignore_errors=True)
 
-    # Create pipe
-    parent_conn, child_conn = mp.Pipe()
-    
-    # Start subprocess in separate process
-    process = mp.Process(target=run_subprocess, args=(cmd, child_conn, timeout))
-    process.start()
-    
-    max_mem = 0
-    while process.is_alive():
-        time.sleep(1)
 
-        handle = nvidia_smi.nvmlDeviceGetHandleByIndex(device)
-        info = nvidia_smi.nvmlDeviceGetMemoryInfo(handle)
-        mem = info.used
-        max_mem = max(mem,max_mem)
-        
-    process.join()
-    if parent_conn.poll():
-        msg = parent_conn.recv()
-        result = msg['result']
-        if msg['success'] == False:
-            print(f"Subprocess failed: error: {msg['error']}, exception: {msg['exception']}")
-    else:
-        result = None
+def gpu_memory_used():
+    """Bytes used on the GPU that the training runs on, from all processes."""
+    device = os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0]
+    out = subprocess.run(['nvidia-smi', f'--id={device}', '--query-gpu=memory.used', '--format=csv,noheader,nounits'],
+                         capture_output=True, text=True, check=True).stdout
+    return int(out) * 1024 ** 2
 
-    return max_mem,result
 
-def run_in_subprocess(cmd,timeout=300):
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)        
-    return result
+def measure(net_index, batch_size, im_sz, base_conf_file, log_file, timeout):
+    """Profile one network, batch size and image size in a subprocess.
 
-def process_single_output(result):
-    # Parse result from stdout - should be "peak_memory,peak_reserved" on last line
-    lines = result.stdout.strip().split('\n')
-    assert lines and ',' in lines[-1], "Could not parse output"
-    parts = lines[-1].split(',')
-    assert len(parts) == 2, "Could not parse output"
-    peak_memory = float(parts[0])
-    peak_reserved = float(parts[1])
-    return peak_memory, peak_reserved
-
-def profile_memory_usage_matrix(cfgi, conf, args, net_type, batchsizes_try, imsizes_try, outfile, crashproof=CRASHPROOF, nvidiasmi=NVIDIASMI, restart=False, mintimestamp=None, recomputenans=False):
-
-    nbatchsizes = len(batchsizes_try)
-    nimsizes = len(imsizes_try)
-    peak_memory = np.zeros((nbatchsizes,nimsizes))
-    peak_reserved = np.zeros((nbatchsizes,nimsizes))
-    peak_memory[:,:] = np.nan
-    peak_reserved[:,:] = np.nan
-
-    memory_allocated_pre = {}
-    memory_reserved_pre = {}    
-    if restart:
-        # find existing csv files for this net type
-        csvfiles, timestamps = find_csv_files(conf, net_type, mintimestamp=mintimestamp)
-        if len(csvfiles) > 0:
-            print(f"Found {len(csvfiles)} existing csv files for this net type, loading data")
-            memory_allocated_pre, memory_reserved_pre, allnan = load_csv_files(csvfiles)                
-
-    fid = open(outfile,'w')
-    fid.write('batch_size,image_size,peak_allocated_bytes,peak_reserved_bytes\n')
-    # close file
-    fid.close()
-
-    for batchsizei in range(len(batchsizes_try)):
-        for imsizei in range(len(imsizes_try)):
-            batchsize_curr = int(batchsizes_try[batchsizei])
-            imsize_curr = int(imsizes_try[imsizei])
-            
-            if (batchsize_curr, imsize_curr) in memory_allocated_pre and (not recomputenans or not np.isnan(memory_allocated_pre[(batchsize_curr, imsize_curr)])):
-                peak_memory[batchsizei,imsizei] = memory_allocated_pre[(batchsize_curr, imsize_curr)]
-                peak_reserved[batchsizei,imsizei] = memory_reserved_pre[(batchsize_curr, imsize_curr)]
-                print(f"Skipping batch size {batchsize_curr}, image size {imsize_curr} - already have data: Peak allocated: {peak_memory[batchsizei,imsizei] / 1024**3:.2f} GB, Peak reserved: {peak_reserved[batchsizei,imsizei] / 1024**3:.2f} GB")
-            else:
-                print(f"\nTrying batch size {batchsize_curr}, image size {imsize_curr}x{imsize_curr}")
-                if crashproof:
-                    # run in subprocess with timeout
-                    cmd = [sys.executable, __file__, 'profilesingle', str(cfgi), str(imsize_curr), str(batchsize_curr)]
-                    try:
-                        if nvidiasmi:
-                            maxmem,result = run_and_profile_memory(cmd,device=device_id,timeout=300)
-                        else:
-                            result = run_in_subprocess(cmd,timeout=300)
-                            maxmem = np.nan
-                        if result is None:
-                            print(f"!!!No result returned for batch size {batchsize_curr}, image size {imsize_curr}")
-                            peak_memory[batchsizei,imsizei] = maxmem
-                            peak_reserved[batchsizei,imsizei] = np.nan
-                            continue
-                        if result.stderr:
-                            print(result.stderr)
-                        if result.stdout:
-                            print(result.stdout)
-                        if result.returncode != 0:
-                            print(f"Subprocess failed with return code {result.returncode}: {result.stderr}")
-                            peak_memory[batchsizei,imsizei] = maxmem
-                            peak_reserved[batchsizei,imsizei] = np.nan
-                            continue
-                        # Parse result from stdout - should be "peak_memory,peak_reserved" on last line
-                        peak_memory_curr, peak_reserved_curr = process_single_output(result)
-                        if not np.isnan(maxmem):
-                            peak_memory_curr = max(peak_memory_curr, maxmem)
-                        peak_memory[batchsizei,imsizei] = peak_memory_curr
-                        peak_reserved[batchsizei,imsizei] = peak_reserved_curr
-                    except Exception as e:
-                        print(f"!!!Failed for batch size {batchsize_curr}, image size {imsize_curr}: {e}")
-                        peak_memory[batchsizei,imsizei] = np.nan
-                        peak_reserved[batchsizei,imsizei] = np.nan
-                else:
-                    peak_memory[batchsizei,imsizei], peak_reserved[batchsizei,imsizei] = profile_memory_usage_single(conf, args, net_type, batchsize_curr, imsize_curr)
-
-            print(f"  Peak allocated: {peak_memory[batchsizei,imsizei] / 1024**3:.2f} GB, Peak reserved: {peak_reserved[batchsizei,imsizei] / 1024**3:.2f} GB")
-            # add this line to the output csv file
-            fid = open(outfile,'a')
-            fid.write(f"{batchsize_curr},{imsize_curr},{peak_memory[batchsizei,imsizei]},{peak_reserved[batchsizei,imsizei]}\n")
-            fid.close()
-
-    return peak_memory, peak_reserved 
-
-# %%
-
-def load_config(cfginfo):
-
-    print(cfginfo)
-    json_trn_file = os.path.join(base_cfg_dir, locfilestr)
-    base_cfg_file = cfginfo['cfgfile']
-    # remove deepnet from base_cfg_file if present
-    if base_cfg_file.startswith('deepnet/'):
-        base_cfg_file = base_cfg_file[len('deepnet/'):]
-    stageidx = int(cfginfo['stageidx'])
-    print(f'Using base config file: {base_cfg_file}, stage index: {stageidx}')
-    cur_view = 0
-    nettype_code = cfginfo['nettype']
-
-    cfgdict = apt.load_config_file(base_cfg_file)
-    trackerdata = cfgdict['TrackerData']
-    if isinstance(trackerdata, list):
-        trackerdata = trackerdata[stageidx]
-    net_type = trackerdata['trnNetTypeString']
-    stage = stagenames[stageidx]
-    argv = [base_cfg_file, '-name', 'base_profile', '-json_trn_file', json_trn_file, '-stage', stage, '-conf_params', '-type', net_type, '-ignore_local', '1', '-cache', cachedir, 'train', '-use_cache', '-skip_db']
-    args = apt.parse_args(argv)
-
-    conf_params = []
-    # create poseConfig
-    conf = apt.create_conf(cfgdict, 
-                            cur_view, 
-                            args.name, 
-                            net_type=net_type, 
-                            cache_dir=cachedir,
-                            conf_params=conf_params,
-                            json_trn_file=json_trn_file,
-                            first_stage=stage=='first',
-                            second_stage=stage=='second')
-    
-    if NKPTS is not None:
-        conf.n_classes = NKPTS
-
-    # set number of iterations to something small
-    conf.dl_steps = NITERS
-    conf.display_step = NITERS
-    conf.save_step = NITERS
-    conf.view = cur_view
-    
-    return conf, args, net_type, nettype_code
-
-# %%
-
-# debug what happens if images size doesn't match conf.imsz
-if False:
-
-    # train for a small number of iterations
-    imsize_curr = 256
-    batchsize_curr = 2
-    create_dummy_training_data(conf, (imsize_curr,imsize_curr), batchsize_curr)
-    conf.imsz = (imsize_curr*2, imsize_curr*2)
-    conf.batch_size = batchsize_curr
-    conf.multi_frame_sz = (imsize_curr*2, imsize_curr*2)
-    apt.train_other_core(net_type, conf, args, restore, model_file)
-
-# %%
-
-def profile(cfgi0=0, cfgi1=None, batchsizes_try=None, imsizes_try=None, nvidiasmi=False, restart=False, mintimestamp=None, recomputenans=False):
-    
-    # use datetime to get current time
-    timestamp = datetime.now().strftime('%Y%m%dT%H%M%S')
-
-    if cfgi1 is None:
-        cfgi1 = len(cfgfiles)
-
-    if batchsizes_try is None:
-        batchsizes_try = 2**np.arange(6,dtype=int)
-    else:
-        batchsizes_try = np.atleast_1d(batchsizes_try).astype(int)
-
-    if imsizes_try is None:
-        imsizes_try = 2**np.arange(6,14,dtype=int)
-    else:
-        imsizes_try = np.atleast_1d(imsizes_try).astype(int)
-
-    print('batch sizes to try: ', batchsizes_try)
-    print('image sizes to try: ', imsizes_try)
-        
-    for cfgi in range(cfgi0,cfgi1):
-        print(f'\nProfiling config file {cfgi+1} of {len(cfgfiles)}')    
-        conf, args, net_type, nettype_code = load_config(cfgfiles[cfgi])
-        outfile = os.path.join(conf.cachedir,f'network_memory_profile_{nettype_code}_{timestamp}.csv')
-        print('Writing results to ', outfile)
-        res = profile_memory_usage_matrix(cfgi, conf, args, net_type, batchsizes_try, imsizes_try, outfile, nvidiasmi=nvidiasmi, restart=restart, mintimestamp=mintimestamp, recomputenans=recomputenans)
-
-        # save results to npy file
-        peak_memory, peak_reserved = res
-        npyfile = os.path.join(conf.cachedir,f'network_memory_profile_{nettype_code}_{timestamp}.npz')
-        print('Saving results to ', npyfile)
-        np.savez(npyfile, peak_memory=peak_memory, peak_reserved=peak_reserved, batchsizes_try=batchsizes_try, imsizes_try=imsizes_try)
-        
-def collect(savedir='network_memory_profile',mintimestamp=None):
+    Returns (peak bytes, was out of memory). The peak is nan if the training failed.
     """
-    collect()
-    Collect results from all config files and save to single csv file per net type
-    """
-    if not os.path.exists(savedir):
-        os.makedirs(savedir)
-    for cfgi in range(len(cfgfiles)):
-        try:
-            conf, args, net_type, nettype_code = load_config(cfgfiles[cfgi])
-        except Exception as e:
-            print(f"!!!Failed to load config for cfgi={cfgi}: {e}")
-            continue
-        
-        print(f'\n\nCollecting results for net type {nettype_code}')
-        # find all files in conf.cachedir that match network_memory_profile_{nettype_code}_{timestamp}.csv
-        csvfiles_old, timestamps_old = find_csv_files(conf, nettype_code, savedir=savedir, mintimestamp=None)
-        csvfiles_new,timestamps_new = find_csv_files(conf, nettype_code, mintimestamp=mintimestamp)
-        csvfiles = csvfiles_old + csvfiles_new
-        timestamps = timestamps_old + timestamps_new
-        if len(csvfiles) == 0:
-            print(f'!!!No csv files found for net type {nettype_code}, skipping')
-            continue
-        print(f'Found {len(csvfiles)} csv files for net type {nettype_code}')
-        order = np.argsort(timestamps)
-        csvfiles = [csvfiles[i] for i in order]
-        timestamps = [timestamps[i] for i in order]
-        memory_allocated, memory_reserved, allnan = load_csv_files(csvfiles)
-        if allnan:
-            print(f'!!!All entries are NaN for net type {nettype_code}, skipping')
-            continue
-        outcsvfile = os.path.join(savedir,f'network_memory_profile_{nettype_code}.csv')
-        # sort keys
-        keys = sorted(memory_allocated.keys())
-        with open(outcsvfile,'w') as f:
-            f.write('batch_size,image_size,peak_allocated_bytes,peak_reserved_bytes\n')
-            for k in keys:
-                bsz, imsz = k
-                alloc = memory_allocated[k]
-                reserv = memory_reserved[k] if k in memory_reserved else np.nan
-                f.write(f'{bsz},{imsz},{alloc},{reserv}\n')
-                
-if __name__ == '__main__':
-    
-    # usage: python profile_network_size_kb.py
-    # runs main function
-    # python profile_network_size_kb.py profile cfgi imsize batchsize
-    # just runs single profile_memory_usage_single for given cfgi, imsize, batchsize
-    # python profile_network_size_kb.py profile --cfgi0 cfgi0 --cfgi1 cfgi1 --batchsizes 2,4,8 --imsizes 64,128,256
-    # runs main function for given range of config files and batch sizes and image sizes
-    parser = argparse.ArgumentParser()
-    parser.add_argument('action', type=str, nargs='?', default='profile', help='Action to perform: profile or collect')
-    parser.add_argument('cfgi', type=int, nargs='?', default=None, help='Index of config file to use (0-based)')
-    parser.add_argument('imsize', type=int, nargs='?', default=None, help='Image size to use (assumes square images)')
-    parser.add_argument('batchsize', type=int, nargs='?', default=None, help='Batch size to use')
-    parser.add_argument('--cfgi0', type=int, default=0, help='Start index of config files to use (0-based)')
-    parser.add_argument('--cfgi1', type=int, default=None, help='End index of config files to use (0-based, exclusive)')
-    parser.add_argument('--batchsizes', type=str, default=None, help='Comma-separated list of batch sizes to try')
-    parser.add_argument('--imsizes', type=str, default=None, help='Comma-separated list of image sizes to try')
-    # add arguments for restarting
-    parser.add_argument('--restart', action='store_true', help='Restart from existing csv files if present')
-    parser.add_argument('--mintimestamp', type=str, default=None, help='Minimum timestamp (YYYYMMDDTHHMMSS) of csv files to use when restarting')
-    parser.add_argument('--recomputenans', action='store_true', help='Recompute entries that are NaN when restarting')
-    
-    args = parser.parse_args()
-    
-    if args.action == 'collect':
-        collect(mintimestamp=args.mintimestamp)
-    elif args.action == 'profilesingle':
-        assert args.cfgi is not None and args.imsize is not None and args.batchsize is not None, "cfgi, imsize, and batchsize must be provided for profilesingle action"
-        print(f'Running single profile for cfgi={args.cfgi}, imsize={args.imsize}, batchsize={args.batchsize}')
-        conf, args2, net_type, nettype_code = load_config(cfgfiles[args.cfgi])
-        peak_memory, peak_reserved = profile_memory_usage_single(conf, args2, net_type, args.batchsize, args.imsize)
-        print(f"{peak_memory},{peak_reserved}")
+    baseline = gpu_memory_used()
+    cmd = [sys.executable, os.path.abspath(__file__), 'profilesingle', '--net_index', str(net_index),
+           '--batchsizes', str(batch_size), '--imsizes', str(im_sz), '--base_conf', base_conf_file]
+    max_used = baseline
+    with open(log_file, 'w') as log:
+        # so that the cuda and nvidia-smi device numbers agree
+        # and so that tensorflow does not grab the whole GPU
+        env = dict(os.environ, CUDA_DEVICE_ORDER='PCI_BUS_ID', TF_FORCE_GPU_ALLOW_GROWTH='true')
+        process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=this_dir, env=env)
+        start = time.time()
+        while process.poll() is None:
+            max_used = max(max_used, gpu_memory_used())
+            if time.time() - start > timeout:
+                process.kill()
+                process.wait()
+            time.sleep(0.1)
+
+    with open(log_file, errors='replace') as log:
+        output = log.read()
+    results = re.findall(f'^{result_prefix}(.*)$', output, flags=re.MULTILINE)
+    if process.returncode != 0 or not results:
+        is_oom = re.search('OutOfMemory|out of memory|ResourceExhausted', output) is not None
+        return math.nan, is_oom
+    return max(max_used - baseline, float(results[-1])), False
+
+
+def read_results(csv_file):
+    """Dict from (network, backbone, batch size, image size) to peak bytes."""
+    with open(csv_file, newline='') as f:
+        return {(r['network'], r['backbone'], int(r['batch_size']), int(r['image_size'])): float(r['peak_bytes'])
+                for r in csv.DictReader(f)}
+
+
+def write_results(csv_file, results):
+    """Write the dict returned by read_results to a csv file."""
+    with open(csv_file, 'w', newline='') as f:
+        writer = csv.writer(f, lineterminator='\n')
+        writer.writerow(['network', 'backbone', 'batch_size', 'image_size', 'peak_bytes'])
+        for key in sorted(results):
+            writer.writerow([*key, results[key]])
+
+
+def profile(nets, batch_sizes, im_sizes, out_dir, base_conf_file, restart, timeout):
+    """Profile the networks over the grid of batch and image sizes."""
+    os.makedirs(os.path.join(out_dir, 'log'), exist_ok=True)
+    for net in nets:
+        name = network_id(net).replace(':', '_')
+        out_file = os.path.join(out_dir, f'network_memory_{name}.csv')
+        results = read_results(out_file) if restart and os.path.exists(out_file) else {}
+        oom_sizes = []
+        for batch_size in sorted(batch_sizes):
+            for im_sz in sorted(im_sizes):
+                key = (net.net_type, net.backbone, batch_size, im_sz)
+                if key in results and not math.isnan(results[key]):
+                    continue
+                if any(batch_size >= b and im_sz >= s for b, s in oom_sizes):
+                    results[key] = math.nan
+                    continue
+                log_file = os.path.join(out_dir, 'log', f'{name}_bs{batch_size}_im{im_sz}.log')
+                peak, is_oom = measure(networks.index(net), batch_size, im_sz, base_conf_file, log_file, timeout)
+                if is_oom:
+                    oom_sizes.append((batch_size, im_sz))
+                results[key] = peak
+                status = 'out of memory' if is_oom else f'failed, see {log_file}' if math.isnan(peak) else \
+                    f'{peak / 1024 ** 3:.2f} GB'
+                print(f'{network_id(net)} batch size {batch_size}, image size {im_sz}: {status}', flush=True)
+                write_results(out_file, results)
+        write_results(out_file, results)
+
+
+def collect(out_dir, collect_file):
+    """Merge the per network csvs into the file that the front end reads."""
+    results = read_results(collect_file) if os.path.exists(collect_file) else {}
+    for csv_file in glob.glob(os.path.join(out_dir, 'network_memory_*.csv')):
+        results.update({k: v for k, v in read_results(csv_file).items() if not math.isnan(v)})
+    write_results(collect_file, results)
+    print(f'Wrote {len(results)} measurements to {collect_file}')
+    have_data = {(k[0], k[1]) for k in results}
+    missing = [network_id(n) for n in networks if (n.net_type, n.backbone) not in have_data]
+    if missing:
+        print(f'No data for: {", ".join(missing)}')
+
+
+def int_list(s):
+    """Parse a comma separated list of integers."""
+    return [int(x) for x in s.split(',')]
+
+
+def main(argv):
+    """Command line entry point."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('action', choices=['list', 'profile', 'profilesingle', 'collect'])
+    parser.add_argument('--networks', help='Comma separated net types or net_type:backbone. Default all')
+    parser.add_argument('--net_index', type=int, help='Index of the network, for profilesingle')
+    parser.add_argument('--batchsizes', type=int_list, default=default_batch_sizes)
+    parser.add_argument('--imsizes', type=int_list, default=default_im_sizes)
+    parser.add_argument('--base_conf', default=default_base_conf)
+    parser.add_argument('--outdir', default=default_out_dir)
+    parser.add_argument('--collect_file', default=default_collect_file)
+    parser.add_argument('--restart', action='store_true', help='Keep existing measurements, redo only the missing and failed')
+    parser.add_argument('--timeout', type=int, default=900, help='Seconds allowed per measurement')
+    args = parser.parse_args(argv)
+
+    check_network_list()
+    if args.action == 'list':
+        for ndx, net in enumerate(networks):
+            print(ndx, network_id(net))
+        for net_type, reason in skipped_networks.items():
+            print(f'- {net_type} not profiled: {reason}')
     elif args.action == 'profile':
-        cfgi0 = args.cfgi0
-        cfgi1 = args.cfgi1
-        batchsizes_try = [int(x) for x in args.batchsizes.split(',')] if args.batchsizes else None
-        imsizes_try = [int(x) for x in args.imsizes.split(',')] if args.imsizes else None
-        profile(cfgi0=cfgi0, cfgi1=cfgi1, batchsizes_try=batchsizes_try, imsizes_try=imsizes_try, restart=args.restart, mintimestamp=args.mintimestamp, recomputenans=args.recomputenans)
-    else:
-        raise ValueError(f"Unknown action: {args.action}")
+        profile(select_networks(args.networks), args.batchsizes, args.imsizes, args.outdir, args.base_conf,
+                args.restart, args.timeout)
+    elif args.action == 'profilesingle':
+        train_once(networks[args.net_index], args.batchsizes[0], args.imsizes[0], args.base_conf)
+    elif args.action == 'collect':
+        collect(args.outdir, args.collect_file)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
