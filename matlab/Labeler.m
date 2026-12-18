@@ -8979,7 +8979,8 @@ classdef Labeler < handle
         end
       end
       crop_sz = max(maxx,maxy);
-      crop_sz = ceil(crop_sz/min_crop)*min_crop;
+      % The +2 matches setup_ma() in deepnet/APT_interface.py, which adds 2 px of slack before rounding up to a multiple of 32
+      crop_sz = ceil((crop_sz + 2)/min_crop)*min_crop ;
       %fprintf('Crop size set to %d\n',crop_sz);
     end
 
