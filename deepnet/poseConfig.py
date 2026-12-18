@@ -244,6 +244,10 @@ class config(object):
         self.multi_loss_mask = True
         # crop images during training
         self.multi_crop_ims = True
+        # How animals are grouped when cropping (only used if multi_crop_ims is True). False: one crop per animal, centered on its bounding box
+        # (the behavior since Nov 2025). True: overlapping animals are merged into clusters and each cluster gets one crop (the older behavior);
+        # the crop size is then set by the largest cluster.
+        self.multi_crop_by_cluster = False
         # For NMS for pose. Suppress poses whose avg matching distance is less than this percentage of the bounding box edge size.
         self.multi_match_dist_factor = .2
         self.multi_scale_by_bbox = False

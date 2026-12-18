@@ -1787,10 +1787,10 @@ def setup_ma(conf):
         ntgt = cur_t['ntgt']
         cur_roi = np.array(cur_t['roi']).reshape([conf.nviews, 2, 4, ntgt])
         cur_roi = np.transpose(cur_roi[conf.view, ...], [2, 1, 0])
-        # clusters = get_clusters(cur_roi)
-        # n_cluster = len(np.unique(clusters))
-        clusters = np.arange(len(cur_roi))
-        n_cluster = len(cur_roi)
+        # Drop targets with no roi (all NaN), as create_ma_crops does, so they don't enter the clustering
+        cur_roi = cur_roi[~np.all(np.isnan(cur_roi), axis=(-1, -2))]
+        clusters = get_crop_groups(cur_roi, conf)
+        n_cluster = len(np.unique(clusters))
         for cndx in range(n_cluster):
             idx = np.where(clusters == cndx)[0]
             cur_rois = cur_roi[idx, ...]
@@ -1809,6 +1809,14 @@ def setup_ma(conf):
     x_sz = int(min( np.ceil(fr_sz[1]/32)*32,max_sz))
 
     conf.imsz = (y_sz,x_sz)
+
+
+def get_crop_groups(rois, conf):
+    # Returns, for each roi, the id (0..n_groups-1) of the group of animals that share a crop. By default each animal is its own group;
+    # if conf.multi_crop_by_cluster is set, overlapping animals are merged into one group (see get_clusters).
+    if conf.get('multi_crop_by_cluster', False, silent=True):
+        return get_clusters(rois)
+    return np.arange(len(rois))
 
 
 def get_clusters(rois):
@@ -1916,8 +1924,6 @@ def create_ma_crops(conf, frame, cur_pts, info, occ, roi, extra_roi):
             final_sel = sel
         return final_sel
 
-    # clusters = get_clusters(roi)
-    # n_clusters = len(np.unique(clusters))
     all_data = []
     mask_sc = 4
     mask_sz = (conf.multi_frame_sz[0]//mask_sc, conf.multi_frame_sz[1]//mask_sc)
@@ -1928,7 +1934,8 @@ def create_ma_crops(conf, frame, cur_pts, info, occ, roi, extra_roi):
     roi = roi[~nan_roi]
     roi[..., 0] = np.clip(roi[..., 0], 0, conf.multi_frame_sz[1])
     roi[..., 1] = np.clip(roi[..., 1], 0, conf.multi_frame_sz[0])
-    n_clusters = len(roi)
+    clusters = get_crop_groups(roi, conf)
+    n_clusters = len(np.unique(clusters))
 
     cur_pts = cur_pts.copy()
     cur_pts = cur_pts[~nan_roi]
@@ -1954,9 +1961,8 @@ def create_ma_crops(conf, frame, cur_pts, info, occ, roi, extra_roi):
     #     frame = np.pad(frame, [[0, 0],[0,pad_x], [0, 0]])
 
     for cndx in range(n_clusters):
-        # idx = np.where(clusters == cndx)[0]
-        # cur_roi = roi[idx, ...].copy()
-        cur_roi = roi[cndx:cndx+1].copy()
+        idx = np.where(clusters == cndx)[0]
+        cur_roi = roi[idx, ...].copy()
 
         x_left, y_top, x_right, y_bottom = random_crop_around_roi(cur_roi)
 
