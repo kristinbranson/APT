@@ -1862,6 +1862,15 @@ def create_mask(roi, sz):
     return mask.astype(bool)
 
 
+def blank_outside_rois(frame, roi, extra_roi):
+    # Returns frame with everything outside the union of the animal ROIs and the extra (labeled-empty) ROIs set to 0.
+    # roi and extra_roi are [n x 4 x 2], extra_roi can be None. Used for multi_use_mask when the frames are not cropped.
+    rois = roi if extra_roi is None else np.concatenate([roi, extra_roi], 0)
+    rois = rois[~np.any(np.isnan(rois), axis=(1, 2))]
+    mask = create_mask(rois, frame.shape[:2])
+    return frame * mask[..., np.newaxis]
+
+
 def create_ma_crops(conf, frame, cur_pts, info, occ, roi, extra_roi):
     def random_crop_around_roi(roi_in):
         x_min = np.clip(roi_in[..., 0].min(),0,conf.multi_frame_sz[1])
@@ -2304,7 +2313,11 @@ def db_from_trnpack(conf, out_fns, nsamples=None, val_split=None):
         if conf.is_multi and conf.multi_crop_ims:
             data_out = create_ma_crops(conf, cur_frame, cur_locs, info, cur_occ, cur_roi, extra_roi)
         else:
-            data_out = [{'im': cur_frame, 'locs': cur_locs, 'info': info, 'occ': cur_occ, 'roi': cur_roi, 'extra_roi': extra_roi}]
+            cur_im = cur_frame
+            if conf.is_multi and conf.multi_use_mask:
+                # create_ma_crops does this for the crops. Without crops it has to be done on the whole frame
+                cur_im = blank_outside_rois(cur_frame, cur_roi, extra_roi)
+            data_out = [{'im': cur_im, 'locs': cur_locs, 'info': info, 'occ': cur_occ, 'roi': cur_roi, 'extra_roi': extra_roi}]
             if conf.is_multi:
                 data_out[0]['max_n']=conf.max_n_animals
         for curd in data_out:
