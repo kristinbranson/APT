@@ -235,12 +235,37 @@ classdef CalRigNPairwiseCalibratedRayTracing < CalRig & matlab.mixin.Copyable
             yEPL = epipolar_line(2,:);
         end
 
+        function [xEPL, yEPL] = aniposeComputeEpipolarLine(obj, iView1, iView2, xy1)
+            % Same as rayTracingComputeEpipolarLine, for a calibration done with anipose:
+            % model_path is an anipose_calibration.pkl instead of a ray-tracing .pth model,
+            % and the Python script return_epipolar_line_anipose.py computes the line.
+            % iView1: View that has been labelled
+            % iView2: View on which epipolar line is drawn
+            cam_label = obj.viewIdToLabel(iView1);
+            cam_projecting = obj.viewIdToLabel(iView2);
+            anipose_script_path = fullfile(APT.Root, 'raytracing_calib', 'programs', 'return_epipolar_line_anipose.py');
+
+            epipolar_line = getEPLRayTracing(obj.model_path, ...
+                                    anipose_script_path, ...
+                                    obj.dividing_col,...
+                                    obj.image_width,...
+                                    cam_label, ...
+                                    cam_projecting,...
+                                    xy1);
+            xEPL = epipolar_line(1,:);
+            yEPL = epipolar_line(2,:);
+        end
+
         %CalRig
         function [xEPL,yEPL] = computeEpiPolarLine(obj,iView1,xy1,iViewEpi,imroi)
             % Aniket Ravan, 4th of Feb 2025
             %[crigstro,ivwLstro,ivwRstro] = obj.getStroCalRig(iView1,iViewEpi); % getStroCalRig gets the meta data for the two cameras involved
             %[xEPL,yEPL] = crigstro.computeEpiPolarLine(ivwLstro,xy1,ivwRstro,imroi); % computeEpipolarLine computes the epipolar line given the meta data
-            [xEPL, yEPL] = obj.rayTracingComputeEpipolarLine(iView1, iViewEpi, xy1);
+            if endsWith(char(obj.model_path), '.pkl') % The calibration was done with anipose
+                [xEPL, yEPL] = obj.aniposeComputeEpipolarLine(iView1, iViewEpi, xy1);
+            else
+                [xEPL, yEPL] = obj.rayTracingComputeEpipolarLine(iView1, iViewEpi, xy1);
+            end
         end
 
         function [X, recon_pixels, reprojection_error] = rayTracingTriangulate(obj, xp)
