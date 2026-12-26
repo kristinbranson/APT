@@ -1963,3 +1963,306 @@ class Arena_adhesion_layer(nn.Module):
         emergent_ray2.t *= 25
         fig, ax = emergent_ray2.visualize(fig, ax, color_labels)
         ax.set_aspect('equal', adjustable='datalim')   
+
+
+class Arena_anipose(nn.Module):
+    def __init__(self, calib_pkl_path):
+        """
+        Parameters
+        ----------
+        calib_pkl_path : str
+            Path to anipose_calibration.pkl produced by tmp_4cam_anipose_v3.py.
+            Expected keys: 'cam0_real', 'cam0_virt', 'cam1_real', 'cam1_virt',
+            each a dict with 'K' (3,3), 'dist' (5,), 'rvec' (3,), 'tvec' (3,).
+            Also: 'IMAGE_MAX' (int, default 1371).
+        """
+        import cv2
+        import pickle
+        super(Arena_anipose, self).__init__()
+
+        with open(calib_pkl_path, 'rb') as f:
+            calib = pickle.load(f)
+
+        def _load(cam_key):
+            c = calib[cam_key]
+            K    = torch.tensor(c['K'],    dtype=torch.float64)
+            dist = torch.tensor(c['dist'].flatten(), dtype=torch.float64)
+            rvec = torch.tensor(c['rvec'].flatten(), dtype=torch.float64)
+            tvec = torch.tensor(c['tvec'].flatten(), dtype=torch.float64)
+            R, _ = cv2.Rodrigues(c['rvec'].reshape(3, 1))
+            R    = torch.tensor(R, dtype=torch.float64)
+            t    = tvec.reshape(3, 1)
+            return K, dist, rvec, R, t
+
+        self.K_c0r, self.dist_c0r, self.rvec_c0r, self.R_c0r, self.t_c0r = _load('cam0_real')
+        self.K_c0v, self.dist_c0v, self.rvec_c0v, self.R_c0v, self.t_c0v = _load('cam0_virt')
+        self.K_c1r, self.dist_c1r, self.rvec_c1r, self.R_c1r, self.t_c1r = _load('cam1_real')
+        self.K_c1v, self.dist_c1v, self.rvec_c1v, self.R_c1v, self.t_c1v = _load('cam1_virt')
+
+        self.IMAGE_MAX = int(calib.get('IMAGE_MAX', 1371))
+        self.virtual_proj_prob_thresh = 1.0
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _triangulate_pair(self,
+                          pix_A, K_A, dist_A, R_A, t_A,
+                          pix_B, K_B, dist_B, R_B, t_B):
+        """
+        Triangulate 3D points from a pair of distorted 2D observations.
+
+        Uses P = [R|t] (no K) with undistorted normalised coordinates so that
+        K is NOT applied twice.  NaN inputs propagate to NaN output.
+
+        Parameters
+        ----------
+        pix_A, pix_B : torch.Tensor (2, N) float64
+            Distorted pixel coordinates.
+        Returns
+        -------
+        pts3d : torch.Tensor (3, N) float64
+        """
+        import cv2
+        import numpy as np
+
+        N = pix_A.shape[1]
+        pts_A = pix_A.numpy().T.reshape(-1, 1, 2).astype(np.float64)
+        pts_B = pix_B.numpy().T.reshape(-1, 1, 2).astype(np.float64)
+
+        # Track which points have NaN in either input — cv2 does not propagate NaN
+        nan_mask = (np.isnan(pts_A).any(axis=(1, 2)) | np.isnan(pts_B).any(axis=(1, 2)))  # (N,)
+
+        # Replace NaNs with 0 so cv2 doesn't crash, then mask output
+        pts_A_safe = np.where(np.isnan(pts_A), 0.0, pts_A)
+        pts_B_safe = np.where(np.isnan(pts_B), 0.0, pts_B)
+
+        norm_A = cv2.undistortPoints(pts_A_safe, K_A.numpy(), dist_A.numpy())  # (N,1,2) normalised
+        norm_B = cv2.undistortPoints(pts_B_safe, K_B.numpy(), dist_B.numpy())
+
+        # P = [R|t]  — correct when points are already normalised (no K)
+        P_A = np.hstack([R_A.numpy(), t_A.numpy()])   # (3, 4)
+        P_B = np.hstack([R_B.numpy(), t_B.numpy()])
+
+        norm_A_2N = norm_A.reshape(-1, 2).T   # (2, N)
+        norm_B_2N = norm_B.reshape(-1, 2).T
+
+        pts4d = cv2.triangulatePoints(P_A, P_B, norm_A_2N, norm_B_2N)  # (4, N)
+        # Avoid divide-by-zero for degenerate / NaN cases
+        w = pts4d[3]
+        w[np.abs(w) < 1e-10] = np.nan
+        pts3d = pts4d[:3] / w
+        # Restore NaN for points where input was NaN
+        pts3d[:, nan_mask] = np.nan
+        return torch.tensor(pts3d, dtype=torch.float64)
+
+    def _project(self, pts3d_3xN, K, dist, rvec, t):
+        """
+        Project 3D world points to distorted 2D pixel coordinates.
+
+        Parameters
+        ----------
+        pts3d_3xN : torch.Tensor (3, N) float64
+        Returns
+        -------
+        pix2d : torch.Tensor (2, N) float64
+        """
+        import cv2
+        import numpy as np
+
+        pts = pts3d_3xN.numpy().T.reshape(-1, 1, 3).astype(np.float64)
+        projected, _ = cv2.projectPoints(pts,
+                                         rvec.numpy().reshape(3, 1),
+                                         t.numpy(),
+                                         K.numpy(),
+                                         dist.numpy())
+        return torch.tensor(projected.reshape(-1, 2).T, dtype=torch.float64)  # (2, N)
+
+    def _six_way_triangulate(self, pix_c0r, pix_c0v, pix_c1r, pix_c1v):
+        """
+        Run all six camera-pair triangulations and return nanmean average.
+
+        Parameters
+        ----------
+        pix_c0r, pix_c0v, pix_c1r, pix_c1v : torch.Tensor (2, N)
+            Distorted pixel coords. Virtual cameras must already have x-flip applied.
+            NaN values indicate missing observations.
+        Returns
+        -------
+        dict with recon_3D and per-pair keys.
+        """
+        zeros = torch.zeros(pix_c0r.shape[1], dtype=torch.float64)
+
+        recon_3D_real    = self._triangulate_pair(pix_c0r, self.K_c0r, self.dist_c0r, self.R_c0r, self.t_c0r,
+                                                   pix_c1r, self.K_c1r, self.dist_c1r, self.R_c1r, self.t_c1r)
+        recon_3D_virtual = self._triangulate_pair(pix_c0v, self.K_c0v, self.dist_c0v, self.R_c0v, self.t_c0v,
+                                                   pix_c1v, self.K_c1v, self.dist_c1v, self.R_c1v, self.t_c1v)
+        recon_3D_1       = self._triangulate_pair(pix_c0v, self.K_c0v, self.dist_c0v, self.R_c0v, self.t_c0v,
+                                                   pix_c0r, self.K_c0r, self.dist_c0r, self.R_c0r, self.t_c0r)
+        recon_3D_2       = self._triangulate_pair(pix_c1v, self.K_c1v, self.dist_c1v, self.R_c1v, self.t_c1v,
+                                                   pix_c1r, self.K_c1r, self.dist_c1r, self.R_c1r, self.t_c1r)
+        recon_3D_12      = self._triangulate_pair(pix_c0v, self.K_c0v, self.dist_c0v, self.R_c0v, self.t_c0v,
+                                                   pix_c1r, self.K_c1r, self.dist_c1r, self.R_c1r, self.t_c1r)
+        recon_3D_21      = self._triangulate_pair(pix_c1v, self.K_c1v, self.dist_c1v, self.R_c1v, self.t_c1v,
+                                                   pix_c0r, self.K_c0r, self.dist_c0r, self.R_c0r, self.t_c0r)
+
+        recon_3D = torch.nanmean(
+            torch.stack([recon_3D_real, recon_3D_virtual,
+                         recon_3D_1, recon_3D_2, recon_3D_12, recon_3D_21], dim=0),
+            dim=0)
+
+        return dict(
+            recon_3D=recon_3D,
+            recon_3D_real=recon_3D_real,
+            recon_3D_virtual=recon_3D_virtual,
+            recon_3D_1=recon_3D_1,
+            recon_3D_2=recon_3D_2,
+            recon_3D_12=recon_3D_12,
+            recon_3D_21=recon_3D_21,
+            closest_distance=zeros.clone(),
+            closest_distance_real=zeros.clone(),
+            closest_distance_virtual=zeros.clone(),
+            closest_distance_1=zeros.clone(),
+            closest_distance_2=zeros.clone(),
+            closest_distance_12=zeros.clone(),
+            closest_distance_21=zeros.clone(),
+        )
+
+    # ------------------------------------------------------------------
+    # Public methods (same signatures as Arena_reprojection_loss_two_cameras_prism_grid_distances)
+    # ------------------------------------------------------------------
+
+    def triangulate(self, pixels, image_width, image_height,
+                    discard_outliers=True, outlier_threshold=2.0):
+        """
+        Triangulate 3D points from four-view pixel observations.
+
+        Parameters
+        ----------
+        pixels : torch.Tensor (2, 4, N)
+            Pixel coordinates in order [cam0_virt, cam0_real, cam1_virt, cam1_real].
+        image_width, image_height : ignored (kept for API compatibility)
+        Returns
+        -------
+        recon_3D, recon_pixels_1_virtual, recon_pixels_1_real,
+        recon_pixels_2_virtual, recon_pixels_2_real, closest_distance
+        """
+        if len(pixels.shape) == 2:
+            pixels = pixels[..., None]
+
+        pix_c0v = pixels[:, 0, :].clone()
+        pix_c0r = pixels[:, 1, :]
+        pix_c1v = pixels[:, 2, :].clone()
+        pix_c1r = pixels[:, 3, :]
+
+        # Virtual camera pixels arrive as raw (unflipped) coordinates.
+        # The anipose calibration bakes in x-flip: x_calib = IMAGE_MAX - x_raw.
+        pix_c0v[0, :] = self.IMAGE_MAX - pix_c0v[0, :]
+        pix_c1v[0, :] = self.IMAGE_MAX - pix_c1v[0, :]
+
+        d = self._six_way_triangulate(pix_c0r, pix_c0v, pix_c1r, pix_c1v)
+        recon_3D = d['recon_3D']
+
+        recon_pixels_1_real    = self._project(recon_3D, self.K_c0r, self.dist_c0r, self.rvec_c0r, self.t_c0r)
+        recon_pixels_2_real    = self._project(recon_3D, self.K_c1r, self.dist_c1r, self.rvec_c1r, self.t_c1r)
+        recon_pixels_1_virtual = self._project(recon_3D, self.K_c0v, self.dist_c0v, self.rvec_c0v, self.t_c0v)
+        recon_pixels_2_virtual = self._project(recon_3D, self.K_c1v, self.dist_c1v, self.rvec_c1v, self.t_c1v)
+
+        # Undo x-flip on reprojected virtual pixels to match raw frame convention
+        recon_pixels_1_virtual[0, :] = self.IMAGE_MAX - recon_pixels_1_virtual[0, :]
+        recon_pixels_2_virtual[0, :] = self.IMAGE_MAX - recon_pixels_2_virtual[0, :]
+
+        return (recon_3D,
+                recon_pixels_1_virtual, recon_pixels_1_real,
+                recon_pixels_2_virtual, recon_pixels_2_real,
+                d['closest_distance'])
+
+    def triangulate_with_pairs(self, pixels, image_width, image_height,
+                               discard_outliers=False, outlier_threshold=2.0):
+        """
+        Extended triangulation returning all six pair reconstructions in a dict.
+
+        Parameters
+        ----------
+        pixels : torch.Tensor (2, 4, N)  [cam0_virt, cam0_real, cam1_virt, cam1_real]
+        Returns
+        -------
+        dict with same keys as Arena_reprojection_loss_two_cameras_prism_grid_distances.triangulate_with_pairs
+        """
+        if len(pixels.shape) == 2:
+            pixels = pixels[..., None]
+
+        pix_c0v = pixels[:, 0, :].clone()
+        pix_c0r = pixels[:, 1, :]
+        pix_c1v = pixels[:, 2, :].clone()
+        pix_c1r = pixels[:, 3, :]
+
+        # Apply x-flip for virtual cameras
+        pix_c0v[0, :] = self.IMAGE_MAX - pix_c0v[0, :]
+        pix_c1v[0, :] = self.IMAGE_MAX - pix_c1v[0, :]
+
+        d = self._six_way_triangulate(pix_c0r, pix_c0v, pix_c1r, pix_c1v)
+        recon_3D = d['recon_3D']
+
+        recon_pixels_1_real    = self._project(recon_3D, self.K_c0r, self.dist_c0r, self.rvec_c0r, self.t_c0r)
+        recon_pixels_2_real    = self._project(recon_3D, self.K_c1r, self.dist_c1r, self.rvec_c1r, self.t_c1r)
+        recon_pixels_1_virtual = self._project(recon_3D, self.K_c0v, self.dist_c0v, self.rvec_c0v, self.t_c0v)
+        recon_pixels_2_virtual = self._project(recon_3D, self.K_c1v, self.dist_c1v, self.rvec_c1v, self.t_c1v)
+
+        # Undo x-flip on reprojected virtual pixels
+        recon_pixels_1_virtual[0, :] = self.IMAGE_MAX - recon_pixels_1_virtual[0, :]
+        recon_pixels_2_virtual[0, :] = self.IMAGE_MAX - recon_pixels_2_virtual[0, :]
+
+        d['recon_pixels_1_real']    = recon_pixels_1_real
+        d['recon_pixels_2_real']    = recon_pixels_2_real
+        d['recon_pixels_1_virtual'] = recon_pixels_1_virtual
+        d['recon_pixels_2_virtual'] = recon_pixels_2_virtual
+        return d
+
+    def forward(self, pixels_virtual_two_cams, pixels_real_two_cams):
+        """
+        Forward pass: triangulate and reproject.
+
+        Parameters
+        ----------
+        pixels_virtual_two_cams : torch.Tensor (8, N)
+        pixels_real_two_cams    : torch.Tensor (8, N)
+        Returns
+        -------
+        dict with recon and reprojection keys.
+        """
+        pix_c0v = torch.hstack((pixels_virtual_two_cams[:2, :],  pixels_virtual_two_cams[2:4, :]))
+        pix_c1v = torch.hstack((pixels_virtual_two_cams[4:6, :], pixels_virtual_two_cams[6:,  :]))
+        pix_c0r = torch.hstack((pixels_real_two_cams[:2, :],     pixels_real_two_cams[2:4, :]))
+        pix_c1r = torch.hstack((pixels_real_two_cams[4:6, :],    pixels_real_two_cams[6:,  :]))
+
+        # Apply x-flip for virtual cameras
+        pix_c0v[0, :] = self.IMAGE_MAX - pix_c0v[0, :]
+        pix_c1v[0, :] = self.IMAGE_MAX - pix_c1v[0, :]
+
+        d = self._six_way_triangulate(pix_c0r, pix_c0v, pix_c1r, pix_c1v)
+        recon_3D = d['recon_3D']
+
+        recon_pixels_1_real         = self._project(recon_3D, self.K_c0r, self.dist_c0r, self.rvec_c0r, self.t_c0r)
+        recon_pixels_2_real         = self._project(recon_3D, self.K_c1r, self.dist_c1r, self.rvec_c1r, self.t_c1r)
+        recon_pixels_1_to_virtual   = self._project(recon_3D, self.K_c0v, self.dist_c0v, self.rvec_c0v, self.t_c0v)
+        recon_pixels_2_to_virtual   = self._project(recon_3D, self.K_c1v, self.dist_c1v, self.rvec_c1v, self.t_c1v)
+        recon_pixels_0_virtual      = self._project(d['recon_3D_virtual'], self.K_c0r, self.dist_c0r, self.rvec_c0r, self.t_c0r)
+        recon_pixels_1_virtual_proj = self._project(d['recon_3D_virtual'], self.K_c1r, self.dist_c1r, self.rvec_c1r, self.t_c1r)
+
+        # Undo x-flip on virtual reprojections
+        recon_pixels_1_to_virtual[0, :] = self.IMAGE_MAX - recon_pixels_1_to_virtual[0, :]
+        recon_pixels_2_to_virtual[0, :] = self.IMAGE_MAX - recon_pixels_2_to_virtual[0, :]
+
+        return dict(
+            recon_3D=recon_3D,
+            recon_3D_real=d['recon_3D_real'],
+            recon_3D_virtual=d['recon_3D_virtual'],
+            recon_pixels_1_real=recon_pixels_1_real,
+            recon_pixels_2_real=recon_pixels_2_real,
+            recon_pixels_1_to_virtual=recon_pixels_1_to_virtual,
+            recon_pixels_2_to_virtual=recon_pixels_2_to_virtual,
+            recon_pixels_0_virtual=recon_pixels_0_virtual,
+            recon_pixels_1_virtual=recon_pixels_1_virtual_proj,
+            closest_distance=d['closest_distance'],
+        )
